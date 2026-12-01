@@ -177,14 +177,18 @@ void exception_handler(struct trapframe *tf) {
         /* Skip ebreak (2 bytes when compressed, 4 bytes otherwise). */
         tf->epc += exception_instruction_length(tf->epc);
         break;
+    //lab5 function1 2411353
+    // A user ecall must not be executed again after we return: skip the
+    // 4-byte ecall instruction, then let syscall() interpret a0..a5.
+    case CAUSE_USER_ECALL:
+        tf->epc += 4;
+        syscall();
+        break;
     default:
         print_trapframe(tf);
         break;
     }
 }
-
-//lab5 function1 YOUR CODE: below is the merged lab3 exception_handler;
-// upgrade it to handle CAUSE_USER_ECALL (syscall dispatch) 
 
 
 static inline void trap_dispatch(struct trapframe *tf)

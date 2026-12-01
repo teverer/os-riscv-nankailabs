@@ -66,8 +66,11 @@ _save_context:
     .endm
 
     .macro RESTORE_ALL
+    LOCAL _save_kernel_sp
+    LOCAL _restore_context
 
     #lab3 function1 2411353
+    #lab5: extended for the S/U round trip.
     # restore the four CSRs saved in slots 32..35.
     # s1-s4 are used as temporaries here; their original values are
     # reloaded from the trapframe further below.
@@ -75,6 +78,18 @@ _save_context:
     LOAD s2, 33*REGBYTES(sp)      # sepc
     LOAD s3, 34*REGBYTES(sp)      # sbadaddr
     LOAD s4, 35*REGBYTES(sp)      # scause
+
+    # Returning to user mode (SPP == 0): sscratch must hold the top of this
+    # process's kernel stack again, otherwise the next trap from user mode
+    # would take the user stack for the kernel stack.  When returning to
+    # the kernel, SAVE_ALL already left sscratch == 0.
+    andi s0, s1, SSTATUS_SPP
+    bnez s0, _restore_context
+_save_kernel_sp:
+    addi s0, sp, 36 * REGBYTES
+    csrw sscratch, s0
+
+_restore_context:
     csrw sstatus, s1
     csrw sepc, s2
     csrw sbadaddr, s3
