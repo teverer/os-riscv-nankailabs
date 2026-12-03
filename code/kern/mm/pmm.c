@@ -377,7 +377,76 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 }
 
 
-//lab5 function3 YOUR CODE 
+//lab5 function3 2412352
+
+// copy_range - copy the page mappings in [start, end) from page table 'from'
+//            - to page table 'to', page by page
+//            - share == true : both page tables map the same physical pages,
+//              the page ref count is increased, no content is copied
+//            - share == false: allocate a new physical page for every valid
+//              source mapping, copy the whole page content, keep the source
+//              page untouched, and rebuild the mapping with the source
+//              permission bits (PTE_U etc.) preserved
+//            - pages without a valid source mapping are simply skipped
+int
+copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+{
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+
+    // copy content by unit of page
+    do
+    {
+        // find the source pte; if the level-0 page table for this region
+        // does not exist at all, skip directly to the next PTSIZE region
+        pte_t *ptep = get_pte(from, start, 0);
+        if (ptep == NULL)
+        {
+            start = ROUNDDOWN(start + PTSIZE, PTSIZE);
+            continue;
+        }
+        // invalid (unmapped) source pte: skip this page
+        if (*ptep & PTE_V)
+        {
+            // prepare the destination pte, allocating page table pages
+            pte_t *nptep = get_pte(to, start, 1);
+            if (nptep == NULL)
+            {
+                return -E_NO_MEM;
+            }
+            // keep the permission bits (PTE_R/W/X/U) of the source pte
+            uint32_t perm = (*ptep & PTE_USER);
+            struct Page *page;
+            if (share)
+            {
+                // share the same physical page, only increase ref count
+                page = pte2page(*ptep);
+                page_ref_inc(page);
+            }
+            else
+            {
+                // allocate a new page and copy the full page content.
+                // alloc_pages() leaves ref == 0 in this framework: the new
+                // page gets exactly one mapping in 'to', so set ref to 1
+                if ((page = alloc_page()) == NULL)
+                {
+                    return -E_NO_MEM;
+                }
+                memcpy(page2kva(page), page2kva(pte2page(*ptep)), PGSIZE);
+                set_page_ref(page, 1);
+            }
+            // establish the mapping in 'to' with the source permissions;
+            // the ref count stays consistent: the single ref set above
+            // corresponds to the new page's single mapping in 'to', and
+            // the TLB is invalidated for the new mapping
+            *nptep = pte_create(page2ppn(page), PTE_V | perm);
+            tlb_invalidate(to, start);
+        }
+        start += PGSIZE;
+    } while (start != 0 && start < end);
+    return 0;
+}
+
 
 
 // lab4 code merged from the lab4 branch

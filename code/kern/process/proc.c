@@ -388,8 +388,8 @@ do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
     {
         proc->pid = get_pid();
         hash_proc(proc);
-        list_add(&proc_list, &(proc->list_link));
-        nr_process++;
+        // link into proc_list and set up the parent/child/sibling relations
+        set_links(proc);
     }
     local_intr_restore(intr_flag);
 
@@ -493,19 +493,9 @@ cpu_idle(void)
     }
 }
 
-// copy_mm - in this lab only kernel threads are created and all of them
-//           share the kernel address space, so there is no user mm to copy.
-//           Keep the interface complete for the later user-process labs.
-static int
-copy_mm(uint32_t clone_flags, struct proc_struct *proc)
-{
-    assert(current->mm == NULL);
-    (void)clone_flags;
-    (void)proc;
-    return 0;
-}
-
-// TODO lab5 function3: replace this lab4 stub with the real user-mm copy.
+// copy_mm is implemented below, right after the "lab5 function3 YOUR CODE"
+// marker: it shares (CLONE_VM) or fully duplicates (normal fork) the user
+// address space of the parent for the new process.
 
 
 
@@ -522,7 +512,73 @@ init_main(void *arg)
 // TODO lab5 function2: init_main must create user_main/kernel_execve instead of the lab4 stub.
 
 
-//lab5 function3 YOUR CODE
+//lab5 function3 2412352
+
+// copy_mm - according to clone_flags, share or duplicate the memory space
+//           of current process (the parent) for the new process 'proc'
+//           - CLONE_VM       : share the parent's mm, only increase mm_count;
+//                              proc->pgdir is identical to the parent's
+//           - normal fork    : build a fresh mm with its own page table root,
+//                              then copy the vma list and all mapped pages
+//           - kernel thread  : current->mm == NULL, keep proc->mm == NULL and
+//                              the kernel page table root set by alloc_proc
+static int
+copy_mm(uint32_t clone_flags, struct proc_struct *proc)
+{
+    struct mm_struct *mm, *oldmm = current->mm;
+
+    // current is a kernel thread: no user address space to copy.
+    // proc keeps mm == NULL and pgdir == boot_pgdir_pa (from alloc_proc)
+    if (oldmm == NULL)
+    {
+        return 0;
+    }
+
+    // CLONE_VM: share the parent's address space
+    if (clone_flags & CLONE_VM)
+    {
+        mm = oldmm;
+        goto good_mm;
+    }
+
+    // normal fork: create a fresh mm and its own page table root
+    int ret = -E_NO_MEM;
+    if ((mm = mm_create()) == NULL)
+    {
+        goto bad_mm;
+    }
+    if (setup_pgdir(mm) != 0)
+    {
+        goto bad_cleanup_mm;
+    }
+    // duplicate the vma list and every mapped page; the parent's page
+    // tables are read concurrently, so hold its mm lock during the copy
+    lock_mm(oldmm);
+    {
+        ret = dup_mmap(mm, oldmm);
+    }
+    unlock_mm(oldmm);
+    if (ret != 0)
+    {
+        goto bad_cleanup_mmap;
+    }
+
+good_mm:
+    mm_count_inc(mm);
+    proc->mm = mm;
+    // pgdir records the physical address of the page table root (for satp)
+    proc->pgdir = PADDR(mm->pgdir);
+    return 0;
+
+bad_cleanup_mmap:
+    exit_mmap(mm);
+bad_cleanup_mm:
+    put_pgdir(mm);
+    mm_destroy(mm);
+bad_mm:
+    // proc->mm stays NULL, nothing is left half-initialized
+    return ret;
+}
 
 
 // do_exit - called by sys_exit

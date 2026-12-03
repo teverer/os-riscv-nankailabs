@@ -202,7 +202,66 @@ out:
     return ret;
 }
 
-//lab5 function3 YOUR CODE 
+//lab5 function3 2412352
+
+// dup_mmap - duplicate the memory map of mm 'from' into mm 'to'
+//            - recreate every vma of 'from' in 'to' with identical
+//              vm_start/vm_end/vm_flags, in the same order
+//            - copy the content of all mapped pages of each vma into the
+//              new page table 'to->pgdir' (share = false for a normal fork)
+//            - on any failure, roll back: unmap the pages and page tables
+//              built so far and release the vma structs already inserted,
+//              so that no half-completed address space is left behind
+//            note: called by copy_mm with the parent's mm (from) locked
+int
+dup_mmap(struct mm_struct *to, struct mm_struct *from)
+{
+    assert(to != NULL && from != NULL && to != from);
+    int ret = -E_NO_MEM;
+    list_entry_t *list = &(from->mmap_list), *le = list;
+    while ((le = list_next(le)) != list)
+    {
+        struct vma_struct *vma, *n_vma;
+        vma = le2vma(le, list_link);
+        // recreate this vma in 'to' with the same range and permissions
+        if ((n_vma = vma_create(vma->vm_start, vma->vm_end, vma->vm_flags)) == NULL)
+        {
+            goto failed;
+        }
+        insert_vma_struct(to, n_vma);
+        // copy every page mapped in [vm_start, vm_end), share = false
+        if ((ret = copy_range(to->pgdir, from->pgdir, vma->vm_start,
+                              vma->vm_end, 0)) != 0)
+        {
+            goto failed;
+        }
+    }
+    return 0;
+
+failed:
+    // roll back: first unmap all pages built in 'to', then free the
+    // now-empty page tables, and finally release the inserted vmas
+    list = &(to->mmap_list), le = list;
+    while ((le = list_next(le)) != list)
+    {
+        struct vma_struct *vma = le2vma(le, list_link);
+        unmap_range(to->pgdir, vma->vm_start, vma->vm_end);
+    }
+    while ((le = list_next(le)) != list)
+    {
+        struct vma_struct *vma = le2vma(le, list_link);
+        exit_range(to->pgdir, vma->vm_start, vma->vm_end);
+    }
+    while ((le = list_next(list)) != list)
+    {
+        list_del(le);
+        kfree(le2vma(le, list_link));
+    }
+    to->mmap_cache = NULL;
+    to->map_count = 0;
+    return ret;
+}
+
 
 
 
