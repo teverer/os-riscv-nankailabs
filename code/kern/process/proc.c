@@ -555,6 +555,8 @@ init_main(void *arg)
 //           of current process (the parent) for the new process 'proc'
 //           - CLONE_VM       : share the parent's mm, only increase mm_count;
 //                              proc->pgdir is identical to the parent's
+//           - CLONE_COW       : fresh mm/page table, but user pages are shared
+//                              read-only with PTE_COW until a write fault
 //           - normal fork    : build a fresh mm with its own page table root,
 //                              then copy the vma list and all mapped pages
 //           - kernel thread  : current->mm == NULL, keep proc->mm == NULL and
@@ -578,7 +580,11 @@ copy_mm(uint32_t clone_flags, struct proc_struct *proc)
         goto good_mm;
     }
 
-    // normal fork: create a fresh mm and its own page table root
+    // COW is an explicit fork option; without it the original full-copy
+    // path below keeps exactly the same semantics as before.
+    bool cow = (clone_flags & CLONE_COW) != 0;
+
+    // normal fork (or COW fork): create a fresh mm and page table root
     int ret = -E_NO_MEM;
     if ((mm = mm_create()) == NULL)
     {
@@ -588,11 +594,11 @@ copy_mm(uint32_t clone_flags, struct proc_struct *proc)
     {
         goto bad_cleanup_mm;
     }
-    // duplicate the vma list and every mapped page; the parent's page
-    // tables are read concurrently, so hold its mm lock during the copy
+    // Duplicate the vma list.  The parent's page tables are read (and, for
+    // COW, their writable bits are cleared), so hold its mm lock throughout.
     lock_mm(oldmm);
     {
-        ret = dup_mmap(mm, oldmm);
+        ret = cow ? dup_mmap_cow(mm, oldmm) : dup_mmap(mm, oldmm);
     }
     unlock_mm(oldmm);
     if (ret != 0)

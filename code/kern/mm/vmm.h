@@ -4,6 +4,7 @@
 #include <defs.h>
 #include <list.h>
 #include <memlayout.h>
+#include <mmu.h>
 #include <sync.h>
 
 // pre define
@@ -52,7 +53,27 @@ int mm_map(struct mm_struct *mm, uintptr_t addr, size_t len, uint32_t vm_flags,
            struct vma_struct **vma_store);
 int mm_unmap(struct mm_struct *mm, uintptr_t addr, size_t len);
 int dup_mmap(struct mm_struct *to, struct mm_struct *from);
+/* COW variant: share pages read-only instead of copying them. */
+int dup_mmap_cow(struct mm_struct *to, struct mm_struct *from);
 void exit_mmap(struct mm_struct *mm);
+
+/* Copy on Write: user write/fetch fault handler.  error_code is the
+ * synchronous exception cause (CAUSE_STORE_PAGE_FAULT / ...). */
+int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr);
+
+/* Deterministic Dirty COW race injection.  The mode is a runtime switch so
+ * the buggy and fixed behaviour can be verified in the same kernel image. */
+#define COW_INJECT_OFF   0
+#define COW_INJECT_BUG   1
+#define COW_INJECT_FIXED 2
+extern int cow_inject_mode;
+extern uintptr_t cow_inject_addr;
+extern int cow_inject_fired;
+extern int cow_fault_count;
+void cow_inject_config(int mode, uintptr_t addr);
+
+/* Kernel-side self test (invoked by the user/cowtest program). */
+void cow_selftest(void);
 uintptr_t get_unmapped_area(struct mm_struct *mm, size_t len);
 int mm_brk(struct mm_struct *mm, uintptr_t addr, size_t len);
 

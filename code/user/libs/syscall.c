@@ -42,6 +42,16 @@ sys_fork(void) {
 }
 
 int
+sys_clone(uint32_t flags) {
+    return syscall(SYS_clone, (uint64_t)flags);
+}
+
+int
+sys_cowtest(void) {
+    return syscall(SYS_cowtest);
+}
+
+int
 sys_wait(int64_t pid, int *store) {
     return syscall(SYS_wait, pid, store);
 }

@@ -191,6 +191,20 @@ void exception_handler(struct trapframe *tf) {
         tf->epc += 4;
         syscall();
         break;
+    //lab5 COW: synchronous page faults.  do_pgfault() fixes the mapping in
+    // place; tf->epc stays unchanged so the faulting instruction is retried.
+    case CAUSE_LOAD_PAGE_FAULT:
+    case CAUSE_STORE_PAGE_FAULT:
+    case CAUSE_FETCH_PAGE_FAULT:
+        if (current != NULL && current->mm != NULL && !trap_in_kernel(tf) &&
+            do_pgfault(current->mm, tf->cause, tf->tval) == 0)
+        {
+            break;
+        }
+        // Not a COW fault (or no user address space): keep the previous
+        // reporting behaviour instead of swallowing the exception.
+        print_trapframe(tf);
+        break;
     default:
         print_trapframe(tf);
         break;

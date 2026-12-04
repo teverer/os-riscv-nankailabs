@@ -248,6 +248,28 @@ run-%: build-%
 run-nox-%: build-%
 	$(V)$(QEMU) -serial mon:stdio $(QEMUOPTS) -nographic
 
+# Build and run the COW self tests (kernel checks + user write isolation).
+# ucore halts with a panic after all user processes quit, so QEMU normally
+# never exits by itself.  Use a background job + sleep/kill instead of
+# GNU timeout, so this also works under a Windows-host make shell.
+.PHONY: test-cow
+test-cow: build-cowtest
+	$(V)@command -v $(QEMU) >/dev/null 2>&1 || { echo "QEMU not found: $(QEMU) (run inside WSL or set QEMU=...)"; exit 1; }
+	$(V)@$(QEMU) -machine virt -nographic -bios default \
+		-device loader,file=$(UCOREIMG),addr=0x80200000 \
+		> $(OBJDIR)/cowtest.log 2>&1 & \
+	qpid=$$!; sleep 10; kill $$qpid 2>/dev/null || true; wait $$qpid 2>/dev/null || true
+	$(V)@grep '\[Test COW' $(OBJDIR)/cowtest.log || { echo "No COW test output; see $(OBJDIR)/cowtest.log"; exit 1; }
+	$(V)@for marker in 'Readonly Sharing' 'Trap Dispatch' 'Refcount' \
+		'Write Isolation' 'Last Mapping' 'Invalid Fault' \
+		'DirtyCOW Bug' 'DirtyCOW Fixed' 'DirtyCOW Difference' \
+		'Child Read' 'Parent Isolated' 'Bidirectional Isolation'; do \
+		grep -q "\[Test COW $$marker\].*PASS" $(OBJDIR)/cowtest.log || \
+		{ echo "Missing COW test: $$marker"; exit 1; }; \
+	done
+	$(V)@grep -q 'cowtest pass.' $(OBJDIR)/cowtest.log || { echo "cowtest did not pass"; exit 1; }
+	$(V)@! grep -q 'FAIL\|user panic' $(OBJDIR)/cowtest.log || { echo "COW test failed"; exit 1; }
+
 build-%: touch
 	$(V)$(MAKE) $(MAKEOPTS) "DEFS+=-DTEST=$* -DTESTSTART=$(RUN_PREFIX)$*_out_start -DTESTSIZE=$(RUN_PREFIX)$*_out_size"
 

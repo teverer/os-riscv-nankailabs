@@ -80,6 +80,15 @@
 #define PTE_D 0x080    // Dirty
 #define PTE_SOFT 0x300 // Reserved for Software
 
+/* Software (PTE_SOFT) bits used by Copy on Write.
+ * PTE_COW records the COW intent independently of PTE_W, so clearing the
+ * writable bit can never be mistaken for "not a COW mapping".
+ * PTE_COW_WAS_W records that this fork cleared PTE_W in the parent PTE;
+ * it is only needed to restore the parent mapping if fork fails. */
+#define PTE_COW        0x100
+#define PTE_COW_WAS_W  0x200
+#define PTE_COW_MASK   (PTE_COW | PTE_COW_WAS_W)
+
 #define PAGE_TABLE_DIR (PTE_V)
 #define READ_ONLY (PTE_R | PTE_V)
 #define READ_WRITE (PTE_R | PTE_W | PTE_V)

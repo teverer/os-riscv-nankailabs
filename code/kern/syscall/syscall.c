@@ -24,6 +24,20 @@ static int sys_fork(uint64_t arg[])
     return do_fork(0, tf->gpr.sp, tf);
 }
 
+// COW fork is requested explicitly through SYS_clone(CLONE_COW); sys_fork
+// keeps the original full-copy behaviour.
+static int sys_clone(uint64_t arg[])
+{
+    struct trapframe *tf = current->tf;
+    return do_fork((uint32_t)arg[0], tf->gpr.sp, tf);
+}
+
+static int sys_cowtest(uint64_t arg[])
+{
+    cow_selftest();
+    return 0;
+}
+
 static int sys_wait(uint64_t arg[])
 {
     int pid = (int)arg[0];
@@ -85,6 +99,7 @@ static int sys_pgdir(uint64_t arg[])
 static int (*syscalls[])(uint64_t arg[]) = {
     [SYS_exit]              sys_exit,
     [SYS_fork]              sys_fork,
+    [SYS_clone]             sys_clone,
     [SYS_wait]              sys_wait,
     [SYS_exec]              sys_exec,
     [SYS_yield]             sys_yield,
@@ -92,6 +107,7 @@ static int (*syscalls[])(uint64_t arg[]) = {
     [SYS_getpid]            sys_getpid,
     [SYS_putc]              sys_putc,
     [SYS_pgdir]             sys_pgdir,
+    [SYS_cowtest]           sys_cowtest,
 };
 
 #define NUM_SYSCALLS        ((sizeof(syscalls)) / (sizeof(syscalls[0])))

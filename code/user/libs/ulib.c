@@ -1,4 +1,5 @@
 #include <defs.h>
+#include <unistd.h>
 #include <syscall.h>
 #include <stdio.h>
 #include <ulib.h>
@@ -13,6 +14,16 @@ exit(int error_code) {
 int
 fork(void) {
     return sys_fork();
+}
+
+int
+cowfork(void) {
+    return sys_clone(CLONE_COW);
+}
+
+int
+cowtest(void) {
+    return sys_cowtest();
 }
 
 int

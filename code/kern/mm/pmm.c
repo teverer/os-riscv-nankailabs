@@ -379,10 +379,42 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 
 //lab5 function3 2412352
 
+// cow_restore_parent_range - undo the parent PTE changes made by a partially
+// completed SHARE_COW copy_range.  PTE_COW_WAS_W in the child PTE records
+// whether this COW mapping cleared a previously writable parent PTE.
+static void
+cow_restore_parent_range(pde_t *from, pde_t *to, uintptr_t start, uintptr_t end)
+{
+    for (uintptr_t addr = start; addr < end; addr += PGSIZE)
+    {
+        pte_t *nptep = get_pte(to, addr, 0);
+        if (nptep == NULL || !(*nptep & PTE_COW))
+        {
+            continue;
+        }
+        pte_t *ptep = get_pte(from, addr, 0);
+        if (ptep == NULL || !(*ptep & PTE_V) ||
+            PTE_ADDR(*nptep) != PTE_ADDR(*ptep))
+        {
+            continue;
+        }
+        pte_t restored = *ptep & ~(PTE_COW | PTE_A | PTE_D);
+        if (*nptep & PTE_COW_WAS_W)
+        {
+            restored |= PTE_W;
+        }
+        *ptep = restored;
+        tlb_invalidate(from, addr);
+    }
+}
+
 // copy_range - copy the page mappings in [start, end) from page table 'from'
 //            - to page table 'to', page by page
 //            - share == true : both page tables map the same physical pages,
 //              the page ref count is increased, no content is copied
+//            - share == SHARE_COW: the same physical page is mapped in both
+//              tables, the ref count is increased, PTE_W is cleared and
+//              PTE_COW is set on both sides (no content is copied)
 //            - share == false: allocate a new physical page for every valid
 //              source mapping, copy the whole page content, keep the source
 //              page untouched, and rebuild the mapping with the source
@@ -394,6 +426,7 @@ copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
     assert(start % PGSIZE == 0 && end % PGSIZE == 0);
     assert(USER_ACCESS(start, end));
 
+    uintptr_t undo_start = start;
     // copy content by unit of page
     do
     {
@@ -412,15 +445,40 @@ copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
             pte_t *nptep = get_pte(to, start, 1);
             if (nptep == NULL)
             {
+                if (share == SHARE_COW)
+                {
+                    cow_restore_parent_range(from, to, undo_start, start);
+                }
                 return -E_NO_MEM;
             }
+            pte_t src_pte = *ptep;
             // keep the permission bits (PTE_R/W/X/U) of the source pte
-            uint32_t perm = (*ptep & PTE_USER);
+            uint32_t perm = (src_pte & PTE_USER);
             struct Page *page;
+            if (share == SHARE_COW)
+            {
+                // COW: no content copy.  Both PTEs now point at the same
+                // page, both lose PTE_W and both carry the COW mark.
+                // PTE_COW_WAS_W remembers that the parent used to be
+                // writable so a failed fork can restore it.
+                page = pte2page(src_pte);
+                page_ref_inc(page);
+                pte_t child_pte = (src_pte & ~(PTE_W | PTE_A | PTE_D)) | PTE_COW;
+                if (src_pte & PTE_W)
+                {
+                    child_pte |= PTE_COW_WAS_W;
+                }
+                *nptep = child_pte;
+                *ptep = (src_pte & ~(PTE_W | PTE_A | PTE_D)) | PTE_COW;
+                tlb_invalidate(to, start);
+                tlb_invalidate(from, start);
+                start += PGSIZE;
+                continue;
+            }
             if (share)
             {
                 // share the same physical page, only increase ref count
-                page = pte2page(*ptep);
+                page = pte2page(src_pte);
                 page_ref_inc(page);
             }
             else
@@ -432,7 +490,7 @@ copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
                 {
                     return -E_NO_MEM;
                 }
-                memcpy(page2kva(page), page2kva(pte2page(*ptep)), PGSIZE);
+                memcpy(page2kva(page), page2kva(pte2page(src_pte)), PGSIZE);
                 set_page_ref(page, 1);
             }
             // establish the mapping in 'to' with the source permissions;
