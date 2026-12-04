@@ -109,10 +109,15 @@ alloc_proc(void)
         memset(proc->name, 0, sizeof(proc->name));
         list_init(&(proc->list_link));
         list_init(&(proc->hash_link));
+        //lab5 function2 2412195: process relationship / waiting state fields
+        proc->exit_code = 0;
+        proc->wait_state = 0;
+        proc->cptr = NULL;
+        proc->yptr = NULL;
+        proc->optr = NULL;
     }
     return proc;
 }
-// TODO lab5 function2: also initialize exit_code / wait_state / cptr / yptr / optr.
 
 
 // set_proc_name - set the name of proc
@@ -278,7 +283,9 @@ kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
     return do_fork(clone_flags | CLONE_VM, 0, &tf);
 }
 
-// TODO lab5 function2: update kernel_thread for lab5 user-process creation.
+//lab5 function2 2412195: kernel_thread keeps the kernel-mode trapframe (S-mode entry
+// through kernel_thread_entry).  Its child can later turn into a user process
+// via user_main -> kernel_execve, which rewrites this trapframe for sret.
 
 
 // setup_kstack - alloc pages with size KSTACKPAGE as process kernel stack
@@ -499,17 +506,47 @@ cpu_idle(void)
 
 
 
+//lab5 function2 2412195: user_main is defined after the KERNEL_EXECVE macros below.
+static int user_main(void *arg);
+
 // init_main - the second kernel thread used to create user_main kernel threads
 static int
 init_main(void *arg)
 {
+    size_t nr_free_pages_store = nr_free_pages();
+    size_t kernel_allocated_store = kallocated();
+
     cprintf("this initproc, pid = %d, name = \"%s\"\n", current->pid, get_proc_name(current));
     cprintf("To U: \"%s\".\n", (const char *)arg);
     cprintf("To U: \"en.., Bye, Bye. :)\"\n");
+
+    // Create the transitional kernel thread that execve()s the first user
+    // program.  It is a child of initproc, so initproc can wait for it and
+    // for any grandchildren reparented to initproc when they exit.
+    int pid = kernel_thread(user_main, NULL, 0);
+    if (pid <= 0)
+    {
+        panic("create user_main failed.\n");
+    }
+
+    // Reap every user-mode process.  do_wait() sleeps (and schedules) while
+    // children are still alive, and returns 0 each time it reaps a zombie.
+    while (do_wait(0, NULL) == 0)
+    {
+    }
+
+    cprintf("all user-mode processes have quit.\n");
+    assert(initproc->cptr == NULL && initproc->yptr == NULL && initproc->optr == NULL);
+    assert(nr_process == 2);
+    assert(list_next(&proc_list) == &(initproc->list_link));
+    assert(list_prev(&proc_list) == &(initproc->list_link));
+    // SLOB never returns the pages it grows for proc_structs, so a small
+    // bounded growth is expected after creating many processes.
+    assert((int)nr_free_pages_store - (int)nr_free_pages() < 16);
+    assert(kernel_allocated_store == kallocated());
+    cprintf("init check memory pass.\n");
     return 0;
 }
-
-// TODO lab5 function2: init_main must create user_main/kernel_execve instead of the lab4 stub.
 
 
 //lab5 function3 2412352
@@ -614,7 +651,273 @@ int do_exit(int error_code)
 #define KERNEL_EXECVE2(x, xstart, xsize) __KERNEL_EXECVE2(x, xstart, xsize)
 
 
-//lab5 function2 YOUR CODE
+//lab5 function2 2412195
+// load_icode - parse the ELF image at [binary, binary+size), create a fresh
+//              user address space for current, and rewrite current->tf so
+//              that the trap-return path (sret) starts the program in user
+//              mode at the ELF entry point with a valid user stack.
+static int
+load_icode(unsigned char *binary, size_t size)
+{
+    if (current->mm != NULL)
+    {
+        panic("load_icode: current->mm must be empty.\n");
+    }
 
+    int ret = -E_NO_MEM;
+    struct mm_struct *mm;
+    if ((mm = mm_create()) == NULL)
+    {
+        goto bad_mm;
+    }
+    if (setup_pgdir(mm) != 0)
+    {
+        goto bad_pgdir_cleanup_mm;
+    }
 
+    // The image may live in user memory (SYS_exec) or kernel memory
+    // (kernel_execve); SSTATUS_SUM lets the kernel read either.  Copy the
+    // headers out so we never depend on their alignment.
+    struct elfhdr elf;
+    if (size < sizeof(elf))
+    {
+        ret = -E_INVAL_ELF;
+        goto bad_elf_cleanup_pgdir;
+    }
+    memcpy(&elf, binary, sizeof(elf));
+    if (elf.e_magic != ELF_MAGIC)
+    {
+        ret = -E_INVAL_ELF;
+        goto bad_elf_cleanup_pgdir;
+    }
+    if (elf.e_phoff == 0 || elf.e_phnum == 0 ||
+        (size_t)elf.e_phoff + (size_t)elf.e_phnum * sizeof(struct proghdr) > size)
+    {
+        ret = -E_INVAL_ELF;
+        goto bad_elf_cleanup_pgdir;
+    }
+
+    struct Page *page = NULL;
+    uint32_t vm_flags, perm;
+    for (uint16_t i = 0; i < elf.e_phnum; i++)
+    {
+        struct proghdr ph;
+        memcpy(&ph, binary + elf.e_phoff + (size_t)i * sizeof(struct proghdr),
+               sizeof(ph));
+        if (ph.p_type != ELF_PT_LOAD)
+        {
+            continue;
+        }
+        if (ph.p_filesz > ph.p_memsz ||
+            (size_t)ph.p_offset + (size_t)ph.p_filesz > size)
+        {
+            ret = -E_INVAL_ELF;
+            goto bad_cleanup_mmap;
+        }
+
+        // Keep the VMA list and the page permissions in sync with p_flags.
+        // RISC-V needs explicit R/W/X bits, unlike the x86 PTE_U-only model.
+        vm_flags = 0;
+        perm = PTE_U;
+        if (ph.p_flags & ELF_PF_X)
+        {
+            vm_flags |= VM_EXEC;
+            perm |= PTE_X;
+        }
+        if (ph.p_flags & ELF_PF_W)
+        {
+            vm_flags |= VM_WRITE;
+            perm |= PTE_W;
+        }
+        if (ph.p_flags & ELF_PF_R)
+        {
+            vm_flags |= VM_READ;
+            perm |= PTE_R;
+        }
+        if ((ret = mm_map(mm, ph.p_va, ph.p_memsz, vm_flags, NULL)) != 0)
+        {
+            goto bad_cleanup_mmap;
+        }
+
+        unsigned char *from = binary + ph.p_offset;
+        size_t off, sz;
+        uintptr_t start = ph.p_va, end, la = ROUNDDOWN(start, PGSIZE);
+
+        // copy the file-backed part of the segment
+        end = ph.p_va + ph.p_filesz;
+        while (start < end)
+        {
+            if ((page = pgdir_alloc_page(mm->pgdir, la, perm)) == NULL)
+            {
+                ret = -E_NO_MEM;
+                goto bad_cleanup_mmap;
+            }
+            off = start - la;
+            sz = PGSIZE - off;
+            la += PGSIZE;
+            if (end < la)
+            {
+                sz -= la - end;
+            }
+            memcpy(page2kva(page) + off, from, sz);
+            start += sz;
+            from += sz;
+        }
+
+        // zero-fill the remainder of the last page and the BSS pages.  This
+        // also covers pure-BSS segments whose p_filesz is zero.
+        end = ph.p_va + ph.p_memsz;
+        if (start < la)
+        {
+            if (start == end)
+            {
+                continue;
+            }
+            off = start + PGSIZE - la;
+            sz = PGSIZE - off;
+            if (end < la)
+            {
+                sz -= la - end;
+            }
+            memset(page2kva(page) + off, 0, sz);
+            start += sz;
+        }
+        while (start < end)
+        {
+            if ((page = pgdir_alloc_page(mm->pgdir, la, perm)) == NULL)
+            {
+                ret = -E_NO_MEM;
+                goto bad_cleanup_mmap;
+            }
+            off = start - la;
+            sz = PGSIZE - off;
+            la += PGSIZE;
+            if (end < la)
+            {
+                sz -= la - end;
+            }
+            memset(page2kva(page) + off, 0, sz);
+            start += sz;
+        }
+    }
+
+    // user stack: one VMA covering the region, a few pages actually mapped
+    vm_flags = VM_READ | VM_WRITE | VM_STACK;
+    if ((ret = mm_map(mm, USTACKTOP - USTACKSIZE, USTACKSIZE, vm_flags, NULL)) != 0)
+    {
+        goto bad_cleanup_mmap;
+    }
+    if (pgdir_alloc_page(mm->pgdir, USTACKTOP - PGSIZE, PTE_USER) == NULL ||
+        pgdir_alloc_page(mm->pgdir, USTACKTOP - 2 * PGSIZE, PTE_USER) == NULL ||
+        pgdir_alloc_page(mm->pgdir, USTACKTOP - 3 * PGSIZE, PTE_USER) == NULL ||
+        pgdir_alloc_page(mm->pgdir, USTACKTOP - 4 * PGSIZE, PTE_USER) == NULL)
+    {
+        ret = -E_NO_MEM;
+        goto bad_cleanup_mmap;
+    }
+
+    // Install the new address space: satp must point at the new page table
+    // before sret starts executing user code.
+    mm_count_inc(mm);
+    current->mm = mm;
+    current->pgdir = PADDR(mm->pgdir);
+    lsatp(current->pgdir);
+    flush_tlb();
+
+    // Build the user-mode trapframe for the common trap-return path.
+    struct trapframe *tf = current->tf;
+    memset(tf, 0, sizeof(struct trapframe));
+    // SPP=0 -> sret returns to user mode; SPIE=1 -> interrupts enabled there;
+    // keep SUM so the kernel can still access user buffers after a trap.
+    tf->status = (read_csr(sstatus) & ~(uintptr_t)SSTATUS_SPP) | SSTATUS_SPIE;
+    tf->epc = elf.e_entry;
+    tf->gpr.sp = USTACKTOP;
+
+    ret = 0;
+out:
+    return ret;
+
+bad_cleanup_mmap:
+    exit_mmap(mm);
+bad_elf_cleanup_pgdir:
+    put_pgdir(mm);
+bad_pgdir_cleanup_mm:
+    mm_destroy(mm);
+bad_mm:
+    goto out;
+}
+
+//lab5 function2 2412195
+// do_execve - replace the current process image with the given ELF binary.
+//             Called both from sys_exec (user) and kernel_execve (kernel).
+int
+do_execve(const char *name, size_t len, unsigned char *binary, size_t size)
+{
+    struct mm_struct *mm = current->mm;
+    if (!user_mem_check(mm, (uintptr_t)name, len, 0))
+    {
+        return -E_INVAL;
+    }
+    if (len > PROC_NAME_LEN)
+    {
+        len = PROC_NAME_LEN;
+    }
+
+    char local_name[PROC_NAME_LEN + 1];
+    memset(local_name, 0, sizeof(local_name));
+    memcpy(local_name, name, len);
+
+    if (mm != NULL)
+    {
+        // Switch off the old page table before unmapping/freeing it.
+        lsatp(boot_pgdir_pa);
+        flush_tlb();
+        if (mm_count_dec(mm) == 0)
+        {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
+        current->mm = NULL;
+    }
+
+    int ret;
+    if ((ret = load_icode(binary, size)) != 0)
+    {
+        do_exit(ret);
+    }
+    set_proc_name(current, local_name);
+    return 0;
+}
+
+//lab5 function2 2412195
+// kernel_execve - run do_execve from the user_main kernel thread, then enter
+//                 the trap-return path with the freshly built user trapframe.
+//                 forkrets() never returns: sret lands in the user program.
+static int
+kernel_execve(const char *name, unsigned char *binary, size_t size)
+{
+    int ret = do_execve(name, strlen(name), binary, size);
+    if (ret < 0)
+    {
+        return ret;
+    }
+    forkrets(current->tf);
+    panic("kernel_execve: forkrets returned.\n");
+    return ret;
+}
+
+//lab5 function2 2412195
+// user_main - transitional kernel thread: execve the embedded user binary.
+static int
+user_main(void *arg)
+{
+#ifdef TEST
+    KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE);
+#else
+    KERNEL_EXECVE(exit);
+#endif
+    panic("user_main execve failed.\n");
+    return 0;
+}
 
