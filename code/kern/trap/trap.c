@@ -123,6 +123,13 @@ void interrupt_handler(struct trapframe *tf) {
         /* Rearm the timer first so that the next tick is not lost. */
         clock_set_next_event();
         ticks++;
+        /* Lab5: a user process may spin without ever calling yield(), so the
+         * timer is the only way to give other processes a turn (and to let a
+         * killed process observe PF_EXITING). */
+        if (current != NULL)
+        {
+            current->need_resched = 1;
+        }
         if (ticks % TICK_NUM == 0) {
             print_ticks();
             /* After SHUTDOWN_AFTER reports, hand the machine back to firmware. */

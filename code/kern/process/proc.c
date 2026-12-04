@@ -618,16 +618,177 @@ bad_mm:
 }
 
 
+//lab5 function4 2412195
 // do_exit - called by sys_exit
-//   1. call exit_mmap & put_pgdir & mm_destroy to free the almost all memory space of process
-//   2. set process' state as PROC_ZOMBIE, then call wakeup_proc(parent) to ask parent reclaim itself.
-//   3. call scheduler to switch to other process
+//   1. release the user address space (switch back to the kernel page table first)
+//   2. become a zombie, store the exit code and wake the waiting parent
+//   3. hand any children to initproc and yield the CPU for good
 int do_exit(int error_code)
 {
-    panic("process exit!!.\n");
+    if (current == idleproc)
+    {
+        panic("idleproc exit.\n");
+    }
+    if (current == initproc)
+    {
+        panic("initproc exit.\n");
+    }
+
+    struct mm_struct *mm = current->mm;
+    if (mm != NULL)
+    {
+        // satp may still point at this mm's page table root; switch to the
+        // kernel page table before unmapping/freeing it.
+        lsatp(boot_pgdir_pa);
+        flush_tlb();
+        if (mm_count_dec(mm) == 0)
+        {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
+        current->mm = NULL;
+    }
+    current->state = PROC_ZOMBIE;
+    current->exit_code = error_code;
+
+    bool intr_flag;
+    struct proc_struct *proc;
+    local_intr_save(intr_flag);
+    {
+        // Ask the parent (if waiting for a child) to reclaim us.
+        proc = current->parent;
+        if (proc != NULL && proc->wait_state == WT_CHILD)
+        {
+            wakeup_proc(proc);
+        }
+        // Reparent our children to initproc so none is left unclaimed.
+        while (current->cptr != NULL)
+        {
+            proc = current->cptr;
+            current->cptr = proc->optr;
+            proc->yptr = NULL;
+            if ((proc->optr = initproc->cptr) != NULL)
+            {
+                initproc->cptr->yptr = proc;
+            }
+            proc->parent = initproc;
+            initproc->cptr = proc;
+            if (proc->state == PROC_ZOMBIE && initproc->wait_state == WT_CHILD)
+            {
+                wakeup_proc(initproc);
+            }
+        }
+    }
+    local_intr_restore(intr_flag);
+
+    schedule();
+    panic("do_exit will not return!! %d.\n", current->pid);
 }
 
-// TODO lab5 function4: implement the real do_exit (exit_mmap/put_pgdir/mm_destroy, zombie, schedule).
+//lab5 function4 2412195
+// do_yield - ask the scheduler to run somebody else at the next opportunity
+int do_yield(void)
+{
+    current->need_resched = 1;
+    return 0;
+}
+
+//lab5 function4 2412195
+// do_kill - mark a process as exiting; a user-mode process will notice the
+//           flag on its next trap and call do_exit(), a waiting process is
+//           woken up so it can check the flag immediately.
+int do_kill(int pid)
+{
+    struct proc_struct *proc;
+    if ((proc = find_proc(pid)) != NULL)
+    {
+        if (!(proc->flags & PF_EXITING))
+        {
+            proc->flags |= PF_EXITING;
+            if (proc->wait_state & WT_INTERRUPTED)
+            {
+                wakeup_proc(proc);
+            }
+            return 0;
+        }
+        return -E_KILLED;
+    }
+    return -E_INVAL;
+}
+
+//lab5 function4 2412195
+// do_wait - wait for a child (pid == 0 means any child) to become a zombie,
+//           then collect its exit code and release its remaining resources.
+int do_wait(int pid, int *code_store)
+{
+    struct mm_struct *mm = current->mm;
+    if (code_store != NULL &&
+        !user_mem_check(mm, (uintptr_t)code_store, sizeof(int), 1))
+    {
+        return -E_INVAL;
+    }
+
+    struct proc_struct *proc;
+    bool intr_flag, haskid;
+repeat:
+    haskid = 0;
+    if (pid != 0)
+    {
+        proc = find_proc(pid);
+        if (proc != NULL && proc->parent == current)
+        {
+            haskid = 1;
+            if (proc->state == PROC_ZOMBIE)
+            {
+                goto found;
+            }
+        }
+    }
+    else
+    {
+        proc = current->cptr;
+        for (; proc != NULL; proc = proc->optr)
+        {
+            haskid = 1;
+            if (proc->state == PROC_ZOMBIE)
+            {
+                goto found;
+            }
+        }
+    }
+    if (haskid)
+    {
+        current->state = PROC_SLEEPING;
+        current->wait_state = WT_CHILD;
+        schedule();
+        if (current->flags & PF_EXITING)
+        {
+            do_exit(-E_KILLED);
+        }
+        goto repeat;
+    }
+    return -E_BAD_PROC;
+
+found:
+    if (proc == idleproc || proc == initproc)
+    {
+        panic("wait idleproc or initproc.\n");
+    }
+    if (code_store != NULL)
+    {
+        *code_store = proc->exit_code;
+    }
+    local_intr_save(intr_flag);
+    {
+        unhash_proc(proc);
+        remove_links(proc);
+    }
+    local_intr_restore(intr_flag);
+    put_kstack(proc);
+    kfree(proc);
+    return 0;
+}
 
 
 #define __KERNEL_EXECVE(name, binary, size) ({           \
