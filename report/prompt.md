@@ -1,6 +1,6 @@
 # Lab5 Prompt 汇总
 
-> 每个模块的提示词按四段式书写：`[PROMPT]` 给任务与修改范围，`[RELY]` 给最小可信上下文，`[GUARANTEE]` 给接口与硬约束，`[SPECIFICATION]` 给可验证的前置/后置/边界行为。模块二/三/四的最终版均为第二次迭代后的提示词，首版遗漏的约束见文末“提示词迭代说明”。
+> 每个模块的提示词按四段式书写：`[PROMPT]` 给任务与修改范围，`[RELY]` 给最小可信上下文，`[GUARANTEE]` 给接口与硬约束，`[SPECIFICATION]` 给可验证的前置/后置/边界行为。模块二/三/四与 Challenge 1 的最终版均为第二次迭代后的提示词，首版遗漏的约束见文末“提示词迭代说明”。
 
 ## 一、功能模块一：用户态系统调用与 S/U 双向恢复【李行阳】
 
@@ -138,34 +138,59 @@ do_kill 对不存在 pid 返回 -E_INVAL，对已置 PF_EXITING 的进程返回 
 
 ~~~text
 [PROMPT]
-在 ucore lab5 上实现 Challenge 1 的 Copy-on-Write：新增 CLONE_COW fork 语义、
-写保护缺页处理、失败回滚与 Dirty COW 模拟测试。
-修改 mmu.h、pmm.c/h、vmm.c/h、proc.c、trap.c、syscall.c、libs/unistd.h、
-user/libs 下 syscall/ulib 接口、user/cowtest.c 与 Makefile 的 test-cow 目标；
-不修改既有评分脚本与其它模块的既有语义。
+**任务**：在当前 ucore 项目中实现 Copy on Write（COW）：fork 时不逐页复制，而是将用户空间页置为只读、父子共享同一物理页；任一方写入触发 page fault 后，内核分配新页、复制内容并恢复可写，保证父子修改互不可见。同时模拟并修复 https://dirtycow.ninja/ 的 COW 竞态错误。
+
+**操作要求**：在项目中修改实际文件，保留代码中现有 fork 的全量复制路径（do_fork/copy_mm/dup_mmap/copy_range 的原语义）；可新增 static 辅助函数、宏、测试钩子与开关，不改测试框架接口。有 bug / 已修复两种行为须能在同一构建中切换验证。
+
+**输出要求**：直接进行文件操作，依据 [RELY]、[GUARANTEE]、[SPECIFICATION] 实现，不引入无关功能。
 
 [RELY]
-do_fork/copy_mm/dup_mmap/copy_range；get_pte/page_ref/page2kva/alloc_page；
-PTE_SOFT=0x300 软件位；trapframe 的 cause/tval/epc；current->mm；
-CLONE_COW 标志；user/cowtest.c 与 cow_selftest 自测入口。
+依赖 vmm/pmm 的页表与映射维护，以及 kern/trap/trapentry.S 中已扩展的 RESTORE_ALL 用户态返回。已有：COW 标记用 PTE_SOFT，状态位 PTE_V/W/R/U/A/D；缺页码 CAUSE_LOAD_PAGE_FAULT、CAUSE_STORE_PAGE_FAULT、CAUSE_FETCH_PAGE_FAULT，缺页地址 tf->tval，当前地址空间 current->mm/current->pgdir。可用：find_vma、get_pte、page_insert/page_remove、unmap_range、alloc_page/free_page、page2kva/pte2page、page_ref_inc/dec、tlb_invalidate、lock_mm/unlock_mm、local_intr_save/restore；trap.c 的 exception_handler 分发同步异常。
 
 [GUARANTEE]
-PTE_COW 与 PTE_COW_WAS_W 独立于 PTE_W，清除写位不能被误判为“非 COW”。
-COW fork：建立新 mm 与页表，复制 VMA，双方 PTE 指向同一物理页，引用计数加一，
-清除 PTE_W/A/D 并置 PTE_COW；PTE_COW_WAS_W 记录父页原本可写。
-do_pgfault：仅处理用户 STORE/FETCH 缺页；要求 VMA 可写且 PTE 带 COW 标记；
-引用计数大于 1 时分配并复制私有页，否则只恢复写位；写回前必须重新读取 PTE，
-若映射已变化则丢弃私有页并以保留的 COW intent 重试；非 COW 缺页返回 -E_INVAL；
-不修改 epc，让故障指令重新执行。fork 失败时通过 PTE_COW_WAS_W 恢复父页表项。
+必须实现或修改：
+```c
+static int copy_mm(uint32_t clone_flags, struct proc_struct *proc);
+int dup_mmap(struct mm_struct *to, struct mm_struct *from);
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share);
+int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr);
+```
+另需 trap.c 分发三类缺页异常、vmm.h 声明新接口，新增软件位 PTE_COW_WAS_W（记录本次 fork 清掉的父页 PTE_W）和测试钩子 cow_inject_hook（BUG/FIXED 两种模式）；允许测试用静态辅助函数、条件编译钩子与开关，不改变现有 fork 全量复制语义。
 
 [SPECIFICATION]
-- 状态：共享只读（COW=1,W=0,ref>=2）→ 写缺页且 ref>1 → 私有可写
-  （COW=0,W=1,ref=1，旧页 ref-1）；最后一个映射写缺页 → 直接恢复 W，不复制；
-  非法/非 COW 缺页 → -E_INVAL 并打印 trapframe。
-- Dirty COW：在识别 COW 之后、写回 PTE 之前注入“映射被丢弃”的竞态；
-  BUG 模式使用过期页指针写回共享页，FIXED 模式检测 PTE 变化并重试。
-- 验收：make 通过；make test-cow 的 12 个 [Test COW ...] 全部 PASS，
-  cowtest pass.；make grade 仍为 130/130。
+
+## fork 路径（copy_mm / dup_mmap / copy_range）
+**Pre-Condition**: 用户进程 fork，当前 mm 有效；COW 路径用单独标志或 share 参数与现有全量复制路径区分。
+**Post-Condition**: fork 快速返回，父子 PTE 指向同一物理页，均清 PTE_W 并置 COW 标记，引用计数等于共享映射数；非 COW 路径保持现有 fork 的逐页复制语义。
+  **Case 1**: COW：不复制内容，仅增引用计数并建立映射，保留 PTE_U 但不可写。
+  **Case 2**: 普通 fork：逐页复制，不置 COW 标记。
+**Requirements**: COW 标记不得被误判为可写；失败须回滚引用计数、已建映射，并按 PTE_COW_WAS_W 恢复父页表项。
+
+## do_pgfault
+**Pre-Condition**: 用户态访问 COW 页触发缺页异常，addr 为故障地址，mm 为当前进程 mm。
+**Post-Condition**: 合法 COW 写/取指处理后返回 0，故障地址映射为本进程独占可写页，原页引用计数减一；非 COW 或非法访问返回错误，不静默修复。
+  **Case 1**: COW 标记且在合法 vma 内：分配新页、复制整页、去 COW 标记并恢复写权限（保留 PTE_U）、更新 TLB；不推进 tf->epc，重执故障指令。
+  **Case 2**: 仅剩一个映射：只清 COW 标记并恢复可写，不复制。
+  **Case 3**: 非 COW、地址非法或内核异常：返回 -E_INVAL 或按既有策略处理，不按 COW 复制。
+**Requirements**: COW 意图须独立记录，不能仅靠 PTE_W；检查、分配复制、更新 PTE 全程由 lock_mm 或关中断串行化；复制后重读 PTE，映射已变则丢弃私有页并重试。
+
+## exception_handler（trap.c）
+**Pre-Condition**: 同步异常 cause 为三类页错误之一，current 与 current->tf 有效。
+**Post-Condition**: 调用 do_pgfault(current->mm, cause, tf->tval) 并返回；其他异常分支保持原行为。
+**Requirements**: 不为 COW 推进 epc；失败按既有路径报告，不吞异常。
+
+## 竞态错误模拟与修复（dirtycow.ninja）
+**Pre-Condition**: 已建立共享只读 COW 页；测试钩子 cow_inject_hook 在 do_pgfault 判定 COW 后、写回 PTE 前触发一次，把该 PTE 改为无 COW 标记的原页只读映射（等价 Linux 的 MADV_DONTNEED 撤映射）并失效 TLB。
+**Post-Condition**: 有 bug 模式须复现写操作越过只读保护、落到原共享页；修复模式下同一序列不再篡改共享页，写入要么重试后在私有页成功，要么被拒绝。
+  **Case 1**: 有 bug：不重检映射，继续使用过期页指针，把可写映射装回仍与父进程共享的物理页，后续写入落在共享页上。
+  **Case 2**: 修复：沿用独立 COW 意图，写回前按 do_pgfault 的 Requirements 重检 PTE 并重试（可结合 PTE_D）。
+  **Case 3**: 未启用注入时走正常 COW，开关不影响现有 fork 与写故障行为。
+**Requirements**: 注入点确定性复现，不依赖时钟调度；测试断言两种模式下共享页内容不同。
+
+## 测试交付与解释
+- 测试用例：父子写隔离、只读共享、引用计数、Dirty COW 注入（两种模式断言共享页差异）。
+- 解释：竞态成因、注入点对应步骤、修复原理。
+- 验收：make 通过，新增测试 PASS，项目现有测试（tools/test_lab5.c）不退化。
 ~~~
 
 ## 提示词迭代说明
