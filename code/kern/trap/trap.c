@@ -95,7 +95,7 @@ void print_regs(struct pushregs *gpr)
 
 extern struct mm_struct *check_mm_struct;
 
-//lab6 function1-2 YOUR CODE update interrupt_handler
+//lab6 function1-2 2411353 update interrupt_handler
 //lab3 function2 2412195
 
 /* interrupt_handler - handle interrupts according to scause */
@@ -123,12 +123,9 @@ void interrupt_handler(struct trapframe *tf) {
         /* Rearm the timer first so that the next tick is not lost. */
         clock_set_next_event();
         ticks++;
-        /* Lab5: a user process may spin without ever calling yield(), so the
-         * timer is the only way to give other processes a turn (and to let a
-         * killed process observe PF_EXITING). */
         if (current != NULL)
         {
-            current->need_resched = 1;
+            sched_class_proc_tick(current);
         }
         break;
     case IRQ_H_TIMER:

@@ -82,7 +82,7 @@ void kernel_thread_entry(void);
 void forkrets(struct trapframe *tf);
 void switch_to(struct context *from, struct context *to);
 
-//lab6 function1-1 YOUR CODE update alloc_proc
+//lab6 function1-1 2411353 update alloc_proc
 
 // alloc_proc - alloc a proc_struct and init all fields of proc_struct
 static struct proc_struct *
@@ -113,6 +113,14 @@ alloc_proc(void)
         proc->cptr = NULL;
         proc->yptr = NULL;
         proc->optr = NULL;
+
+        // wakeup_proc will enqueue the process once creation is complete.
+        proc->rq = NULL;
+        list_init(&proc->run_link);
+        proc->time_slice = 0;
+        skew_heap_init(&proc->lab6_run_pool);
+        proc->lab6_stride = 0;
+        proc->lab6_priority = 1;
     }
     return proc;
 }
@@ -375,6 +383,13 @@ do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
         goto fork_out;
     }
     proc->parent = current;
+#ifdef SCHED_BENCH
+    //lab6 challenge1 2412195: publish the estimate before the first enqueue.
+    if (current->mm != NULL)
+    {
+        proc->lab6_priority = current->lab6_priority;
+    }
+#endif
 
     if (setup_kstack(proc) != 0)
     {
