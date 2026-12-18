@@ -195,6 +195,7 @@ $(call finish_all)
 IGNORE_ALLDEPS	= clean \
 				  dist-clean \
 				  grade \
+				  challenge1 \
 				  touch \
 				  print-.+ \
 				  run-.+ \
@@ -251,7 +252,7 @@ run-nox-%: build-%
 build-%: touch
 	$(V)$(MAKE) $(MAKEOPTS) "DEFS+=-DTEST=$* -DTESTSTART=$(RUN_PREFIX)$*_out_start -DTESTSIZE=$(RUN_PREFIX)$*_out_size"
 
-.PHONY: grade touch
+.PHONY: grade challenge1 touch
 
 GRADE_GDB_IN	:= .gdb.in
 GRADE_QEMU_OUT	:= .qemu.out
@@ -271,6 +272,10 @@ grade:
 	$(V)python3 tools/inject.py $(GRADE_TMP)
 	$(V)cd $(GRADE_TMP) && $(SH) tools/grade.sh
 	$(V)$(RM) -rf $(GRADE_TMP)
+
+# lab6 challenge1 2412195
+challenge1:
+	$(V)python3 tools/schedbench.py
 
 touch:
 	$(V)$(foreach f,$(TOUCH_FILES),$(TOUCH) $(f))
