@@ -5,6 +5,7 @@
 #include <kmalloc.h>
 #include <vfs.h>
 #include <file.h>
+#include <inode.h>
 #include <iobuf.h>
 #include <sysfile.h>
 #include <stat.h>
@@ -363,7 +364,13 @@ sysfile_mmap(uintptr_t addr, size_t len, int prot, int flags, int fd, off_t offs
         return -E_INVAL;
     }
 
-    uint32_t vm_flags = 0;
+    // Lab9 Challenge 2 2412195. MAP_* bits overlap VM_READ/VM_WRITE.
+    int mode = flags & (MAP_SHARED | MAP_PRIVATE);
+    if ((mode != MAP_SHARED && mode != MAP_PRIVATE) ||
+        (flags & ~(MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED)) ||
+        (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)))
+        return -E_INVAL;
+    uint32_t vm_flags = mode == MAP_SHARED ? VM_SHARED : VM_PRIVATE;
     if (prot & PROT_READ)
         vm_flags |= VM_READ;
     if (prot & PROT_WRITE)
@@ -374,12 +381,13 @@ sysfile_mmap(uintptr_t addr, size_t len, int prot, int flags, int fd, off_t offs
     struct file *file = NULL;
     if (!(flags & MAP_ANONYMOUS))
     {
-        if (!file_testfd(fd, 1, (prot & PROT_WRITE) ? 1 : 0))
+        if (!file_testfd(fd, 1, mode == MAP_SHARED && (prot & PROT_WRITE)))
         {
             return -E_INVAL;
         }
         file = fd2file_struct(fd);
-        if (file == NULL)
+        uint32_t type;
+        if (file == NULL || vop_gettype(file->node, &type) != 0 || !S_ISREG(type))
         {
             return -E_INVAL;
         }

@@ -1,4 +1,5 @@
 #include <vmm.h>
+#include <mapping.h>
 #include <sync.h>
 #include <string.h>
 #include <assert.h>
@@ -79,6 +80,7 @@ vma_create(uintptr_t vm_start, uintptr_t vm_end, uint32_t vm_flags)
         vma->vm_start = vm_start;
         vma->vm_end = vm_end;
         vma->vm_flags = vm_flags;
+        vma->mapping = NULL;
         vma->vm_files = NULL;
         vma->vm_file = NULL; // 初始化文件映射指针
         vma->vm_pgoff = 0;   // 初始化页偏移
@@ -180,6 +182,7 @@ vma_attach_file(struct vma_struct *vma, struct file *file, int pgoff,
 static void
 vma_destroy(struct vma_struct *vma)
 {
+    mapping_drop(vma);
     if (vma->vm_file != NULL) fd_array_release(vma->vm_file);
     if (vma->vm_files != NULL && files_count_dec(vma->vm_files) == 0)
         files_destroy(vma->vm_files);
@@ -236,6 +239,25 @@ out:
     return ret;
 }
 
+// Lab9 Challenge 2 2412195. Both parent and child must fault on the
+// next private write, including pages copied by an earlier COW fault.
+static void protect_private(struct vma_struct *vma)
+{
+    pde_t *pgdir = vma->vm_mm->pgdir;
+    for (uintptr_t va = vma->vm_start; va < vma->vm_end; ) {
+        pte_t *pte = get_pte(pgdir, va, 0);
+        if (pte == NULL) {
+            va = ROUNDDOWN(va + PTSIZE, PTSIZE);
+            continue;
+        }
+        if ((*pte & PTE_V) && (*pte & PTE_W)) {
+            *pte = (*pte & ~PTE_W) | PTE_COW;
+            tlb_invalidate(pgdir, va);
+        }
+        va += PGSIZE;
+    }
+}
+
 //lab5 function3 2412352
 int
 dup_mmap(struct mm_struct *to, struct mm_struct *from)
@@ -255,9 +277,13 @@ dup_mmap(struct mm_struct *to, struct mm_struct *from)
         }
         if (vma->vm_file != NULL)
             vma_attach_file(n_vma, vma->vm_file, vma->vm_pgoff, vma->vm_files);
+        mapping_clone(n_vma, vma);
         insert_vma_struct(to, n_vma);
+        if ((vma->vm_flags & VM_PRIVATE) && (vma->vm_flags & VM_WRITE))
+            protect_private(vma);
+        bool share = (vma->vm_flags & (VM_SHARED | VM_PRIVATE)) != 0;
         if ((ret = copy_range(to->pgdir, from->pgdir, vma->vm_start,
-                              vma->vm_end, 0)) != 0)
+                              vma->vm_end, share)) != 0)
         {
             goto failed;
         }
@@ -301,6 +327,8 @@ void exit_mmap(struct mm_struct *mm)
     while ((le = list_next(le)) != list)
     {
         struct vma_struct *vma = le2vma(le, list_link);
+        if (mapping_flush(vma) != 0)
+            cprintf("exit_mmap: writeback failed at %p\n", vma->vm_start);
         unmap_range(pgdir, vma->vm_start, vma->vm_end);
     }
     while ((le = list_next(le)) != list)
@@ -334,6 +362,7 @@ bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len)
 //          - now just call check_vmm to check correctness of vmm
 void vmm_init(void)
 {
+    mapping_init();
     check_vmm();
 }
 
@@ -520,7 +549,11 @@ int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
     addr = ROUNDDOWN(addr, PGSIZE);
     pte_t *pte = get_pte(mm->pgdir, addr, 1);
     if (pte == NULL) return -E_NO_MEM;
-    if (*pte & PTE_V) return -E_INVAL;
+    if (*pte & PTE_V) {
+        if (error_code == CAUSE_STORE_PAGE_FAULT && (*pte & PTE_COW))
+            return mapping_cow(vma, addr, perm);
+        return -E_INVAL;
+    }
     struct Page *page;
     if (*pte != 0) {
         if (!swap_init_ok) return -E_INVAL;
@@ -531,6 +564,13 @@ int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
         }
         page->pra_vaddr = addr;
         return swap_map_swappable(mm, addr, page, 1);
+    }
+
+    if (vma->mapping != NULL) {
+        ret = mapping_fault(vma, addr, perm);
+        if (!ret && error_code == CAUSE_STORE_PAGE_FAULT && (*pte & PTE_COW))
+            ret = mapping_cow(vma, addr, perm);
+        return ret;
     }
 
     page = pgdir_alloc_page(mm->pgdir, addr, perm);
@@ -662,9 +702,12 @@ do_mmap(struct mm_struct *mm, uintptr_t addr, size_t len, uint32_t vm_flags,
         struct file *file, off_t offset)
 {
     if (mm == NULL || !len || len > USERTOP - USERBASE ||
-        !vm_flags || (vm_flags & ~(VM_READ | VM_WRITE | VM_EXEC)))
+        !(vm_flags & (VM_READ | VM_WRITE | VM_EXEC)) ||
+        (vm_flags & ~(VM_READ | VM_WRITE | VM_EXEC | VM_SHARED | VM_PRIVATE)) ||
+        ((vm_flags & VM_SHARED) && (vm_flags & VM_PRIVATE)))
         return -E_INVAL;
     if (file != NULL && (file->status != FD_OPENED || !file->readable ||
+        ((vm_flags & VM_SHARED) && (vm_flags & VM_WRITE) && !file->writable) ||
         offset < 0 || offset % PGSIZE || offset / PGSIZE > 0x7fffffff))
         return -E_INVAL;
 
@@ -686,6 +729,14 @@ do_mmap(struct mm_struct *mm, uintptr_t addr, size_t len, uint32_t vm_flags,
 
     struct vma_struct *vma = vma_create(start, end, vm_flags);
     if (vma == NULL) return -E_NO_MEM;
+    // Legacy kernel callers pass protection bits only.
+    if ((vm_flags & VM_SHARED) || (file && (vm_flags & VM_PRIVATE))) {
+        int ret = mapping_attach(vma, file ? file->node : NULL);
+        if (ret) {
+            kfree(vma);
+            return ret;
+        }
+    }
     if (file != NULL)
         vma_attach_file(vma, file, offset / PGSIZE, current ? current->filesp : NULL);
     insert_vma_struct(mm, vma);
@@ -707,6 +758,8 @@ do_munmap(struct mm_struct *mm, uintptr_t addr, size_t len)
         if (vma->vm_start != start || vma->vm_end != end) return -E_INVAL;
 
         if (mm->pgdir != NULL) {
+            int ret = mapping_flush(vma);
+            if (ret) return ret;
             unmap_range(mm->pgdir, start, end);
             exit_range(mm->pgdir, start, end);
         }

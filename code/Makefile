@@ -159,7 +159,11 @@ $(foreach p,$(USER_BINS),$(eval $(call fscopy,$(p),$(SFSROOT)$(SLASH))))
 $(SFSROOT):
 	$(V)$(MKDIR) $@
 
-$(SFSIMG): $(SFSROOT) $(SFSBINS) | $(call totarget,mksfs)
+# Lab9 Challenge 2 2412195. SFS has no create operation in the shell.
+$(SFSROOT)/map-data: | $(SFSROOT)
+	@touch $@
+
+$(SFSIMG): $(SFSROOT) $(SFSROOT)/map-data $(SFSBINS) | $(call totarget,mksfs)
 	$(V)dd if=/dev/zero of=$@ bs=1kB count=640
 	@$(call totarget,mksfs) $@ $(SFSROOT)
 
@@ -358,3 +362,7 @@ tags:
 .PHONY: challenge1
 challenge1:
 	@python3 -u tools/replacement.py
+
+.PHONY: challenge2
+challenge2:
+	@python3 -B -u tools/check_mappings.py

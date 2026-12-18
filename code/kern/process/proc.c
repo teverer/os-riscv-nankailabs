@@ -16,6 +16,9 @@
 #include <vfs.h>
 #include <sysfile.h>
 #include <stat.h>
+#ifdef CHECK_MAPPINGS
+#include <sbi.h>
+#endif
 /* ------------- process/thread mechanism design&implementation -------------
 (an simplified Linux process/thread mechanism )
 introduction:
@@ -592,7 +595,14 @@ init_main(void *arg)
     assert(nr_process == 2);
     assert(list_next(&proc_list) == &(initproc->list_link));
     assert(list_prev(&proc_list) == &(initproc->list_link));
+#ifdef CHECK_MAPPINGS
+    extern void mapping_check(void);
+    mapping_check();
+#endif
     fs_cleanup();
+#ifdef CHECK_MAPPINGS
+    sbi_shutdown();
+#endif
     return 0;
 }
 

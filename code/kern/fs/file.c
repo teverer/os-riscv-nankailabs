@@ -3,6 +3,7 @@
 #include <vfs.h>
 #include <proc.h>
 #include <file.h>
+#include <mapping.h>
 #include <unistd.h>
 #include <iobuf.h>
 #include <inode.h>
@@ -219,7 +220,7 @@ file_read(int fd, void *base, size_t len, size_t *copied_store) {
     fd_array_acquire(file);
 
     struct iobuf __iob, *iob = iobuf_init(&__iob, base, len, file->pos);
-    ret = vop_read(file->node, iob);
+    ret = mapping_io(file->node, iob, 0);
 
     size_t copied = iobuf_used(iob);
     if (file->status == FD_OPENED) {
@@ -245,7 +246,7 @@ file_write(int fd, void *base, size_t len, size_t *copied_store) {
     fd_array_acquire(file);
 
     struct iobuf __iob, *iob = iobuf_init(&__iob, base, len, file->pos);
-    ret = vop_write(file->node, iob);
+    ret = mapping_io(file->node, iob, 1);
 
     size_t copied = iobuf_used(iob);
     if (file->status == FD_OPENED) {

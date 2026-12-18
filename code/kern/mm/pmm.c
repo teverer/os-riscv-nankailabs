@@ -485,7 +485,7 @@ copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
             }
             pte_t src_pte = *ptep;
             // keep the permission bits (PTE_R/W/X/U) of the source pte
-            uint32_t perm = (src_pte & PTE_USER);
+            uint32_t perm = src_pte & (PTE_USER | PTE_COW);
             struct Page *page;
             if (share)
             {

@@ -20,6 +20,7 @@ struct vma_struct
     uint32_t vm_flags;       // flags of vma
     list_entry_t list_link;  // linear list link which sorted by start addr of vma
     int vm_pgoff;            // file offset in pages
+    struct mapping *mapping;       // Lab9 Challenge 2 2412195: shared backing
     struct files_struct *vm_files; // owns the descriptor slot across fork/close
     struct file *vm_file;    // mapped file pointer
 };
@@ -31,6 +32,8 @@ struct vma_struct
 #define VM_WRITE 0x00000002
 #define VM_EXEC 0x00000004
 #define VM_STACK 0x00000008
+#define VM_SHARED  0x00000010
+#define VM_PRIVATE 0x00000020
 
 // the control struct for a set of vma using the same PDT
 struct mm_struct
