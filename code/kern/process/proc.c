@@ -124,7 +124,8 @@ alloc_proc(void)
         skew_heap_init(&proc->lab6_run_pool);
         proc->lab6_stride = 0;
         proc->lab6_priority = 1;
-        //lab8 function1-1 YOUR CODE update alloc_proc
+        //lab8 function1-1 2411353 update alloc_proc
+        proc->filesp = NULL;
     }
     return proc;
 }
@@ -223,7 +224,7 @@ get_pid(void)
     return last_pid;
 }
 
-//lab8 function1-2 YOUR CODE update proc_run
+//lab8 function1-2 2411353 update proc_run
 //lab4 function3 2411353
 // proc_run - make process "proc" running on cpu
 //            save the current context, switch to the new page table and
@@ -238,10 +239,7 @@ proc_run(struct proc_struct *proc)
         local_intr_save(intr_flag);
         {
             current = proc;
-            // switch to the new process's address space (Sv39):
-            // satp = MODE(8) | PPN of the page table root
-            write_csr(satp, ((uintptr_t)SATP_MODE_SV39 << 60) |
-                                (next->pgdir >> RISCV_PGSHIFT));
+            lsatp(next->pgdir);
             flush_tlb();
             switch_to(&(prev->context), &(next->context));
         }
@@ -441,7 +439,7 @@ copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf)
     proc->context.sp = (uintptr_t)(proc->tf);
 }
 
-//lab8 function1-3 YOUR CODE update do_fork
+//lab8 function1-3 2411353 update do_fork
 // do_fork - create a new child process/thread for current process/thread
 //           return the child's pid on success, or a negative error code
 int
@@ -466,8 +464,11 @@ do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
     {
         goto bad_fork_cleanup_proc;
     }
-    if (copy_mm(clone_flags, proc) != 0)
+    if ((ret = copy_files(clone_flags, proc)) != 0)
+        goto bad_fork_cleanup_kstack;
+    if ((ret = copy_mm(clone_flags, proc)) != 0)
     {
+        put_files(proc);
         goto bad_fork_cleanup_kstack;
     }
     copy_thread(proc, stack, tf);
