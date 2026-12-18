@@ -30,6 +30,71 @@ unsigned int swap_in_seq_no[MAX_SEQ_NO], swap_out_seq_no[MAX_SEQ_NO];
 
 static void check_swap(void);
 
+#ifdef LAB9_CHALLENGE1
+#include <swap_lru.h>
+#include <sbi.h>
+
+// Lab9 Challenge 1 2412352. Reuse the four-frame boot test unchanged.
+static bool benchmarking;
+
+static void check_isolation(struct swap_manager *policy)
+{
+     struct mm_struct a = {0}, b = {0};
+     struct Page x = {0}, y = {0}, *victim = NULL;
+     assert(policy->init_mm(&a) == 0 && policy->init_mm(&b) == 0);
+     assert(policy->map_swappable(&a, PGSIZE, &x, 0) == 0);
+     assert(policy->map_swappable(&b, PGSIZE, &y, 0) == 0);
+     assert(policy->map_swappable(&b, PGSIZE, &x, 0) != 0);
+     assert(policy->swap_out_victim(&b, &victim, 0) == 0 && victim == &y);
+     assert(policy->swap_out_victim(&b, &victim, 0) != 0 && victim == &y);
+     assert(policy->swap_out_victim(&a, &victim, 0) == 0 && victim == &x);
+}
+
+static void compare_managers(void)
+{
+     struct swap_manager *policies[] = {
+          &swap_manager_fifo, &swap_manager_clock, &swap_manager_lru,
+     };
+     check_isolation(&swap_manager_clock);
+     check_isolation(&swap_manager_lru);
+     cprintf("Clock/LRU isolation and empty queue: PASS\n");
+     sm = &swap_manager_lru;
+     assert(sm->init() == 0);
+     check_swap();
+     benchmarking = 1;
+     for (int i = 0; i < 3; i++) {
+          sm = policies[i];
+          assert(sm->init() == 0);
+          cprintf("BEGIN policy %s\n", sm->name);
+          check_swap();
+          cprintf("END faults=%d\n", pgfault_num);
+     }
+     cprintf("Replacement checks complete\n");
+     sbi_shutdown();
+}
+
+static int replay_trace(void)
+{
+     // check_content_set has already touched pages 1..4 in order.
+     const char trace[] = "125213451212";
+     cprintf("Trace: 1234%s\n", trace);
+     assert(swap_tick_event(check_mm_struct) == 0);
+     bool new_page = 1;
+     for (int i = 0; trace[i]; i++) {
+          int id = trace[i] - '0';
+          volatile unsigned char *p = (volatile unsigned char *)(uintptr_t)(id * PGSIZE);
+          if (id == 5 && new_page) {
+               *p = 0x0e;
+               new_page = 0;
+          } else {
+               assert(*p == 0x09 + id);
+          }
+          assert(swap_tick_event(check_mm_struct) == 0);
+     }
+     return 0;
+}
+#endif
+
 int swap_init(void)
 {
      swapfs_init();
@@ -49,6 +114,9 @@ int swap_init(void)
           swap_init_ok = 1;
           cprintf("SWAP: manager = %s\n", sm->name);
           check_swap();
+#ifdef LAB9_CHALLENGE1
+          compare_managers();
+#endif
           sm = &swap_manager_clock;
           r = sm->init();
           cprintf("SWAP: manager = %s\n", sm->name);
@@ -162,6 +230,9 @@ check_content_set(void)
 static inline int
 check_content_access(void)
 {
+#ifdef LAB9_CHALLENGE1
+     if (benchmarking) return replay_trace();
+#endif
      int ret = sm->check_swap();
      return ret;
 }

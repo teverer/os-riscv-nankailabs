@@ -354,3 +354,7 @@ tags:
 	$(V)find . -type f -name "*.[chS]" >cscope.files
 	$(V)cscope -bq 
 	$(V)ctags -L cscope.files
+
+.PHONY: challenge1
+challenge1:
+	@python3 -u tools/replacement.py
