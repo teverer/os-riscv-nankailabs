@@ -17,6 +17,8 @@
 #include <sbi.h>
 #include <proc.h>
 
+void dev_stdin_write(char c);
+
 #define TICK_NUM 2
 
 static void print_ticks()
@@ -126,6 +128,8 @@ void interrupt_handler(struct trapframe *tf) {
         if (current != NULL)
         {
             run_timer_list();
+            //lab8 function3 2412352: forward console input to the stdin wait queue.
+            dev_stdin_write(cons_getc());
         }
         break;
     case IRQ_H_TIMER:

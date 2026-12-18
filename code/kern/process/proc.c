@@ -15,6 +15,7 @@
 #include <fs.h>
 #include <vfs.h>
 #include <sysfile.h>
+#include <stat.h>
 /* ------------- process/thread mechanism design&implementation -------------
 (an simplified Linux process/thread mechanism )
 introduction:
@@ -563,7 +564,7 @@ cpu_idle(void)
 }
 
 //lab5 function2 2412195: user_main is defined after the KERNEL_EXECVE macros below.
-static int user_main(void *arg);
+static int user_main(void *);
 
 // init_main - the second kernel thread used to create user_main kernel threads
 static int
@@ -853,7 +854,144 @@ load_icode_read(int fd, void *buf, size_t len, off_t offset)
     return 0;
 }
 
-//lab8 function3 YOUR CODE update load_icode
+//lab8 function3 2412352
+static int load_icode(int fd, int argc, char **kargv)
+{
+    assert(current->mm == NULL);
+    struct stat st;
+    struct elfhdr elf;
+    int ret = sysfile_fstat(fd, &st);
+    if (ret != 0)
+        return ret;
+    if ((ret = load_icode_read(fd, &elf, sizeof(elf), 0)) != 0)
+        return ret;
+    if (elf.e_magic != ELF_MAGIC || elf.e_elf[0] != 2 || elf.e_elf[1] != 1 ||
+        elf.e_machine != 243 || elf.e_type != 2 || elf.e_phentsize != sizeof(struct proghdr) ||
+        elf.e_phoff > st.st_size ||
+        elf.e_phnum > (st.st_size - elf.e_phoff) / sizeof(struct proghdr))
+        return -E_INVAL_ELF;
+
+    struct mm_struct *mm = mm_create();
+    if (mm == NULL)
+        return -E_NO_MEM;
+    if ((ret = setup_pgdir(mm)) != 0) {
+        mm_destroy(mm);
+        return ret;
+    }
+    bool executable = 0;
+    uintptr_t last = USERBASE;
+    for (unsigned i = 0; i < elf.e_phnum; i++) {
+        struct proghdr ph;
+        ret = load_icode_read(fd, &ph, sizeof(ph), elf.e_phoff + i * sizeof(ph));
+        if (ret != 0)
+            goto fail;
+        if (ph.p_type != ELF_PT_LOAD)
+            continue;
+        ret = -E_INVAL_ELF;
+        if (ph.p_filesz > ph.p_memsz || ph.p_offset > st.st_size ||
+            ph.p_filesz > st.st_size - ph.p_offset)
+            goto fail;
+        if (ph.p_memsz == 0)
+            continue;
+        // PT_LOAD segments are sorted by virtual address in the user ELF.
+        if (ph.p_va < last || ph.p_va >= USTACKTOP - USTACKSIZE ||
+            ph.p_memsz > USTACKTOP - USTACKSIZE - ph.p_va)
+            goto fail;
+        uintptr_t end = ph.p_va + ph.p_memsz, file_end = ph.p_va + ph.p_filesz;
+        last = ROUNDUP(end, PGSIZE);
+        uint32_t flags = 0, perm = PTE_U;
+        if (ph.p_flags & ELF_PF_R) {
+            flags |= VM_READ;
+            perm |= PTE_R;
+        }
+        if (ph.p_flags & ELF_PF_W) {
+            flags |= VM_WRITE;
+            perm |= PTE_W | PTE_R;
+        }
+        if (ph.p_flags & ELF_PF_X) {
+            flags |= VM_EXEC;
+            perm |= PTE_X;
+            if (elf.e_entry >= ph.p_va && elf.e_entry < end)
+                executable = 1;
+        }
+        if (!flags)
+            goto fail;
+        if ((ret = mm_map(mm, ph.p_va, ph.p_memsz, flags, NULL)) != 0)
+            goto fail;
+        for (uintptr_t va = ROUNDDOWN(ph.p_va, PGSIZE); va < end; va += PGSIZE) {
+            struct Page *page = pgdir_alloc_page(mm->pgdir, va, perm);
+            if (!page) {
+                ret = -E_NO_MEM;
+                goto fail;
+            }
+            char *dst = page2kva(page);
+            memset(dst, 0, PGSIZE);
+            uintptr_t lo = va < ph.p_va ? ph.p_va : va;
+            uintptr_t hi = va + PGSIZE < file_end ? va + PGSIZE : file_end;
+            if (hi > lo) {
+                ret = load_icode_read(fd, dst + (lo - va), hi - lo, ph.p_offset + (lo - ph.p_va));
+                if (ret != 0)
+                    goto fail;
+            }
+        }
+    }
+    if (!executable) {
+        ret = -E_INVAL_ELF;
+        goto fail;
+    }
+
+    ret = mm_map(mm, USTACKTOP - USTACKSIZE, USTACKSIZE, VM_READ | VM_WRITE | VM_STACK, NULL);
+    if (ret != 0)
+        goto fail;
+    uintptr_t strings = USTACKTOP;
+    for (int i = 0; i < argc; i++)
+        strings -= strlen(kargv[i]) + 1;
+    uintptr_t sp = ROUNDDOWN(strings - (argc + 2) * sizeof(uintptr_t), 16);
+    // EXEC_MAX_ARG_NUM * (EXEC_MAX_ARG_LEN + 1) fits comfortably in USTACKSIZE.
+    uintptr_t bottom = ROUNDDOWN(sp, PGSIZE) - 4 * PGSIZE;
+    if (bottom < USTACKTOP - USTACKSIZE + PGSIZE) {
+        ret = -E_INVAL;
+        goto fail;
+    }
+    for (uintptr_t va = bottom; va < USTACKTOP; va += PGSIZE) {
+        struct Page *page = pgdir_alloc_page(mm->pgdir, va, PTE_U | PTE_R | PTE_W);
+        if (!page) {
+            ret = -E_NO_MEM;
+            goto fail;
+        }
+        memset(page2kva(page), 0, PGSIZE);
+    }
+
+    mm_count_inc(mm);
+    current->mm = mm;
+    current->pgdir = PADDR(mm->pgdir);
+    lsatp(current->pgdir);
+    flush_tlb();
+    asm volatile("fence.i" ::: "memory");
+    *(uintptr_t *)sp = argc;
+    char **argv = (char **)(sp + sizeof(uintptr_t));
+    for (int i = 0; i < argc; i++) {
+        size_t len = strlen(kargv[i]) + 1;
+        argv[i] = (char *)strings;
+        memcpy(argv[i], kargv[i], len);
+        strings += len;
+    }
+    argv[argc] = NULL;
+    struct trapframe *tf = current->tf;
+    memset(tf, 0, sizeof(*tf));
+    tf->epc = elf.e_entry;
+    tf->gpr.sp = sp;
+    tf->gpr.a0 = argc;
+    tf->gpr.a1 = (uintptr_t)argv;
+    tf->status = (read_csr(sstatus) & ~SSTATUS_SPP) | SSTATUS_SPIE | SSTATUS_SUM;
+    return 0;
+
+fail:
+    exit_mmap(mm);
+    put_pgdir(mm);
+    mm_destroy(mm);
+    return ret;
+}
 
 // this function isn't very correct in LAB8
 static void
@@ -899,7 +1037,6 @@ failed_cleanup:
 
 
 // Lab5 exec uses the path and argv supplied by the Lab8 user library.
-static int load_icode(int fd, int argc, char **kargv);
 
 int do_execve(const char *name, int argc, const char **argv)
 {
