@@ -159,7 +159,11 @@ $(foreach p,$(USER_BINS),$(eval $(call fscopy,$(p),$(SFSROOT)$(SLASH))))
 $(SFSROOT):
 	$(V)$(MKDIR) $@
 
-$(SFSIMG): $(SFSROOT) $(SFSBINS) | $(call totarget,mksfs)
+# lab8 function2 2412195: SFS has no directory create operation.
+$(SFSROOT)/sfs-check: | $(SFSROOT)
+	@printf "fixture" > $@
+
+$(SFSIMG): $(SFSROOT) $(SFSBINS) $(SFSROOT)/sfs-check | $(call totarget,mksfs)
 	$(V)dd if=/dev/zero of=$@ bs=1kB count=2048
 	@$(call totarget,mksfs) $@ $(SFSROOT)
 

@@ -10,7 +10,7 @@ static unsigned char data[SIZE], check[SIZE];
 
 int main(void)
 {
-    int fd = open("sfs-check", O_CREAT | O_RDWR | O_TRUNC);
+    int fd = open("sfs-check", O_RDWR | O_TRUNC);
     assert(fd >= 0);
     for (int i = 0; i < SIZE; i++)
         data[i] = (i * 17 + 3) % 251;
