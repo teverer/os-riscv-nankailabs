@@ -520,6 +520,10 @@ init_main(void *arg)
     cprintf("To U: \"%s\".\n", (const char *)arg);
     cprintf("To U: \"en.., Bye, Bye. :)\"\n");
 
+#ifdef CHECK_LOCKS
+    extern void check_detection(void);
+    check_detection();
+#endif
     extern void check_sync(void);
     check_sync();
 

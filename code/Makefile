@@ -299,3 +299,8 @@ tags:
 	$(V)find . -type f -name "*.[chS]" >cscope.files
 	$(V)cscope -bq 
 	$(V)ctags -L cscope.files
+
+# lab7 challenge1 2412352
+.PHONY: challenge1
+challenge1:
+	@python3 tools/check_detect.py

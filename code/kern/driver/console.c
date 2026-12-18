@@ -34,5 +34,6 @@ int cons_getc(void) {
         c = sbi_console_getchar();
     }
     local_intr_restore(intr_flag);
-    return c;
+    //lab7 challenge1 2412352: SBI returns -1 when no character is ready.
+    return c < 0 ? 0 : c;
 }
