@@ -97,3 +97,23 @@ static void phi_put_forks_condvar(int32_t i);
 **Requirements**: 维护记录时避免被抢占。正例必须完成并回收，异常用例分开启动，
 验证监控器提示后退出 QEMU。限制测试时间，输出各用例结果并重跑 make grade。
 ~~~
+
+## 五、Challenge 2：简化 RCU【李行阳 2411353】
+
+~~~text
+[PROMPT]
+**任务**：参考 Linux RCU，在 Lab7 的单核 ucore 中实现读、复制、更新机制，标记 2411353。
+
+[RELY]
+内核线程、信号量、local_intr_save/restore、kmalloc 和 kfree。允许读线程被切换。
+
+[GUARANTEE]
+提供初始化、取得只读快照、结束读取和替换对象的接口，说明旧对象由谁回收。
+
+[SPECIFICATION]
+**Pre-Condition**: 写者先准备独立的新对象，发布后对象内容保持不变。
+**Case 1**: 旧读者尚未结束时允许发布，新读者可立即取得新版本。
+**Case 2**: 写者等待此前的读者全部退出，不应被新读者持续阻塞。串行化多个写者。
+**Post-Condition**: 旧对象只在宽限期结束后释放一次。读者不持有写锁。
+**Requirements**: 用 make challenge2 验证嵌套读取、跨调度读取、回收时机和连续更新。
+~~~
