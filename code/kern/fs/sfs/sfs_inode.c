@@ -540,7 +540,60 @@ sfs_close(struct inode *node) {
     return vop_fsync(node);
 }
 
-//lab8 function2 YOUR CODE
+//lab8 function2 2412195
+static int
+sfs_io_nolock(struct sfs_fs *sfs, struct sfs_inode *sin, void *buf,
+              off_t offset, size_t *alenp, bool write)
+{
+    struct sfs_disk_inode *din = sin->din;
+    size_t len = *alenp, done = 0;
+    int ret = 0;
+    *alenp = 0;
+    if (offset < 0 || offset > SFS_MAX_FILE_SIZE)
+        return -E_INVAL;
+    if (len == 0 || (!write && offset >= din->size))
+        return 0;
+    if (offset == SFS_MAX_FILE_SIZE)
+        return -E_INVAL;
+
+    size_t limit = write ? SFS_MAX_FILE_SIZE : din->size;
+    if (len > limit - offset)
+        len = limit - offset;
+    int (*part)(struct sfs_fs *, void *, size_t, uint32_t, off_t)
+        = write ? sfs_wbuf : sfs_rbuf;
+    int (*block)(struct sfs_fs *, void *, uint32_t, uint32_t)
+        = write ? sfs_wblock : sfs_rblock;
+
+    while (done < len) {
+        size_t pos = offset + done;
+        size_t blkoff = pos % SFS_BLKSIZE;
+        size_t count = SFS_BLKSIZE - blkoff;
+        if (count > len - done)
+            count = len - done;
+        uint32_t index = pos / SFS_BLKSIZE, blkno;
+        // The seek path has already extended any gap before the write.
+        if (index > din->blocks || (!write && index == din->blocks)) {
+            ret = -E_INVAL;
+            goto out;
+        }
+        ret = sfs_bmap_load_nolock(sfs, sin, index, &blkno);
+        if (ret != 0)
+            goto out;
+        char *ptr = (char *)buf + done;
+        ret = count == SFS_BLKSIZE ? block(sfs, ptr, blkno, 1)
+                                    : part(sfs, ptr, count, blkno, blkoff);
+        if (ret != 0)
+            goto out;
+        done += count;
+    }
+out:
+    *alenp = done;
+    if (write && done && offset + done > din->size) {
+        din->size = offset + done;
+        sin->dirty = 1;
+    }
+    return ret;
+}
 
 /*
  * sfs_io - Rd/Wr file. the wrapper of sfs_io_nolock
