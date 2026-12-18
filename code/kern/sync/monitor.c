@@ -28,4 +28,24 @@ monitor_free (monitor_t * mtp, size_t num_cv) {
     kfree(mtp->cv);
 }
 
-//lab7 function1 YOUR CODE
+//lab7 function1 2411353
+void cond_wait(condvar_t *cv)
+{
+    monitor_t *mt = cv->owner;
+    cv->count++;
+    up(mt->next_count ? &mt->next : &mt->mutex);
+    down(&cv->sem);
+    // The signaler handed the monitor directly to this waiter.
+    cv->count--;
+}
+
+void cond_signal(condvar_t *cv)
+{
+    if (cv->count == 0)
+        return;
+    monitor_t *mt = cv->owner;
+    mt->next_count++;
+    up(&cv->sem);
+    down(&mt->next);
+    mt->next_count--;
+}
