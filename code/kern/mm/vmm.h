@@ -20,6 +20,7 @@ struct vma_struct
     uint32_t vm_flags;       // flags of vma
     list_entry_t list_link;  // linear list link which sorted by start addr of vma
     int vm_pgoff;            // file offset in pages
+    struct files_struct *vm_files; // owns the descriptor slot across fork/close
     struct file *vm_file;    // mapped file pointer
 };
 

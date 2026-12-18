@@ -9,6 +9,8 @@
 #include <swap.h>
 #include <kmalloc.h>
 #include <file.h>
+#include <vfs.h>
+#include <inode.h>
 #include <iobuf.h>
 #include <unistd.h>
 
@@ -77,6 +79,7 @@ vma_create(uintptr_t vm_start, uintptr_t vm_end, uint32_t vm_flags)
         vma->vm_start = vm_start;
         vma->vm_end = vm_end;
         vma->vm_flags = vm_flags;
+        vma->vm_files = NULL;
         vma->vm_file = NULL; // 初始化文件映射指针
         vma->vm_pgoff = 0;   // 初始化页偏移
     }
@@ -162,6 +165,27 @@ void insert_vma_struct(struct mm_struct *mm, struct vma_struct *vma)
     mm->map_count++;
 }
 
+// lab9 function2 2412195. The descriptor lives inside its owner's file table.
+static void
+vma_attach_file(struct vma_struct *vma, struct file *file, int pgoff,
+                struct files_struct *files)
+{
+    vma->vm_file = file;
+    vma->vm_pgoff = pgoff;
+    vma->vm_files = files;
+    fopen_count_inc(file);
+    if (files != NULL) files_count_inc(files);
+}
+
+static void
+vma_destroy(struct vma_struct *vma)
+{
+    if (vma->vm_file != NULL) fd_array_release(vma->vm_file);
+    if (vma->vm_files != NULL && files_count_dec(vma->vm_files) == 0)
+        files_destroy(vma->vm_files);
+    kfree(vma);
+}
+
 // mm_destroy - free mm and mm internal fields
 void mm_destroy(struct mm_struct *mm)
 {
@@ -171,7 +195,7 @@ void mm_destroy(struct mm_struct *mm)
     while ((le = list_next(list)) != list)
     {
         list_del(le);
-        kfree(le2vma(le, list_link)); // kfree vma
+        vma_destroy(le2vma(le, list_link)); // kfree vma
     }
     kfree(mm); // kfree mm
     mm = NULL;
@@ -229,6 +253,8 @@ dup_mmap(struct mm_struct *to, struct mm_struct *from)
             ret = -E_NO_MEM;
             goto failed;
         }
+        if (vma->vm_file != NULL)
+            vma_attach_file(n_vma, vma->vm_file, vma->vm_pgoff, vma->vm_files);
         insert_vma_struct(to, n_vma);
         if ((ret = copy_range(to->pgdir, from->pgdir, vma->vm_start,
                               vma->vm_end, 0)) != 0)
@@ -255,7 +281,7 @@ failed:
     while ((le = list_next(list)) != list)
     {
         list_del(le);
-        kfree(le2vma(le, list_link));
+        vma_destroy(le2vma(le, list_link));
     }
     to->mmap_cache = NULL;
     to->map_count = 0;
@@ -481,145 +507,46 @@ int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
         return -E_INVAL;
     }
 
-    // 2. 写权限检查（仅对写操作检查）
-    // RISC-V: cause == 15 (CAUSE_STORE_PAGE_FAULT) 表示写操作
-    bool is_write = (error_code == 15);
-    if (is_write && !(vma->vm_flags & VM_WRITE))
-    {
-        cprintf("do_pgfault: write to non-writable vma\n");
+    // RISC-V writable leaf entries must also be readable.
+    uint32_t flags = vma->vm_flags, perm = PTE_U;
+    if (flags & (VM_READ | VM_WRITE)) perm |= PTE_R;
+    if (flags & VM_WRITE) perm |= PTE_W;
+    if (flags & VM_EXEC) perm |= PTE_X;
+    if ((error_code == CAUSE_STORE_PAGE_FAULT && !(perm & PTE_W)) ||
+        (error_code == CAUSE_LOAD_PAGE_FAULT && !(perm & PTE_R)) ||
+        (error_code == CAUSE_FETCH_PAGE_FAULT && !(perm & PTE_X)))
         return -E_INVAL;
-    }
-
-    // 3. 设置页权限
-    // RISC-V 要求：必须设置 PTE_R 才能访问页面
-    uint32_t perm = PTE_U | PTE_R; // 用户可访问 + 可读
-    if (vma->vm_flags & VM_WRITE)
-    {
-        perm |= PTE_W;
-    }
 
     addr = ROUNDDOWN(addr, PGSIZE);
-
-    // 4. 获取 PTE（必要时创建页表）
-    pte_t *ptep = get_pte(mm->pgdir, addr, 1);
-    if (ptep == NULL)
-    {
-        cprintf("get_pte in do_pgfault failed\n");
-        return -E_NO_MEM;
-    }
-
-    /*
-     * =================================================
-     * 5. mmap 文件映射缺页处理
-     *    模仿 Linux 的处理方式：
-     *    - 文件映射的页面在缺页时从文件读取
-     *    - 使用 file_seek + file_read 来读取指定偏移的数据
-     * =================================================
-     */
-    if (vma->vm_file != NULL)
-    {
-        // 文件映射：只处理"页尚未建立"的情况
-        if (*ptep == 0)
-        {
-            // 分配物理页
-            struct Page *page = pgdir_alloc_page(mm->pgdir, addr, perm);
-            if (page == NULL)
-            {
-                cprintf("pgdir_alloc_page in mmap pgfault failed\n");
-                return -E_NO_MEM;
-            }
-
-            void *kva = page2kva(page);
-            // 先清零，防止文件末尾不足一页时有脏数据
-            memset(kva, 0, PGSIZE);
-
-            // 计算文件偏移
-            // vm_pgoff 是映射起始的页偏移，加上当前页相对于映射起始的偏移
-            size_t page_index = (addr - vma->vm_start) / PGSIZE;
-            off_t file_offset = (vma->vm_pgoff + page_index) * PGSIZE;
-
-            // 先 seek 到正确位置，再读取
-            struct file *file = vma->vm_file;
-            int fd = file->fd;
-            off_t saved_pos = file->pos; // 保存当前游标
-
-            ret = file_seek(fd, file_offset, LSEEK_SET);
-            if (ret != 0)
-            {
-                cprintf("file_seek in mmap pgfault failed: %e\n", ret);
-                // 即使 seek 失败，页面已分配，返回成功让进程继续
-                // 页面内容为零
-                return 0;
-            }
-
-            size_t read_size = 0;
-            ret = file_read(fd, kva, PGSIZE, &read_size);
-
-            // 恢复文件游标
-            file_seek(fd, saved_pos, LSEEK_SET);
-
-            if (ret != 0 && ret != -E_EOF)
-            {
-                cprintf("file_read in mmap pgfault failed: %e\n", ret);
-                // 读取失败，但页面已分配，返回成功
-                return 0;
-            }
-            // 读取成功（可能读取了 0 到 PGSIZE 字节）
+    pte_t *pte = get_pte(mm->pgdir, addr, 1);
+    if (pte == NULL) return -E_NO_MEM;
+    if (*pte & PTE_V) return -E_INVAL;
+    struct Page *page;
+    if (*pte != 0) {
+        if (!swap_init_ok) return -E_INVAL;
+        if ((ret = swap_in(mm, addr, &page)) != 0) return ret;
+        if ((ret = page_insert(mm->pgdir, page, addr, perm)) != 0) {
+            free_page(page);
+            return ret;
         }
-        // 如果 *ptep != 0，说明页面已存在，直接返回成功
-        return 0;
+        page->pra_vaddr = addr;
+        return swap_map_swappable(mm, addr, page, 1);
     }
 
-    /*
-     * ==================================
-     * 6. 匿名页 / swap 缺页处理
-     * ==================================
-     */
-    if (*ptep == 0)
-    {
-        // 匿名页：分配新页并清零
-        if (pgdir_alloc_page(mm->pgdir, addr, perm) == NULL)
-        {
-            cprintf("pgdir_alloc_page in do_pgfault failed\n");
-            return -E_NO_MEM;
+    page = pgdir_alloc_page(mm->pgdir, addr, perm);
+    if (page == NULL) return -E_NO_MEM;
+    void *kva = page2kva(page);
+    memset(kva, 0, PGSIZE);
+    if (vma->vm_file != NULL) {
+        // Read by inode: the fd may have been closed or inherited since mmap.
+        off_t pos = (off_t)vma->vm_pgoff * PGSIZE + (addr - vma->vm_start);
+        struct iobuf iob;
+        iobuf_init(&iob, kva, PGSIZE, pos);
+        if ((ret = vop_read(vma->vm_file->node, &iob)) != 0) {
+            page_remove(mm->pgdir, addr);
+            return ret;
         }
     }
-    else
-    {
-        // PTE不为0，可能是swap条目或者是已存在的页面
-      if (swap_init_ok)
-            {
-            // swap 页：从交换区换入
-            struct Page *page = NULL;
-            if ((ret = swap_in(mm, addr, &page)) != 0)
-            {
-                cprintf("swap_in in do_pgfault failed\n");
-                return ret;
-            }
-            page_insert(mm->pgdir, page, addr, perm);
-            swap_map_swappable(mm, addr, page, 1);
-            page->pra_vaddr = addr;
-            }
-        else
-        {
-            // swap未初始化，但PTE不为0
-            // 检查是否是有效页面（PTE_V位）
-            if (*ptep & PTE_V)
-            {
-                // 页面已经存在，可能是权限问题，直接返回成功
-                return 0;
-            }
-            // 不是有效页面，可能是残留的swap条目或无效数据
-            // 清除PTE并分配新页面
-            *ptep = 0;
-            if (pgdir_alloc_page(mm->pgdir, addr, perm) == NULL)
-            {
-                cprintf("pgdir_alloc_page in do_pgfault failed (swap not ready)\n");
-                return -E_NO_MEM;
-            }
-        }
-    }
-
     return 0;
 }
 
@@ -698,5 +625,71 @@ bool copy_string(struct mm_struct *mm, char *dst, const char *src,
  * 3. 返回找到的地址，失败返回0
  */
 
- //lab9 function2 YOUR CODE
+// lab9 function2 2412195
+static bool
+mapping_bounds(uintptr_t addr, size_t len, uintptr_t *start, uintptr_t *end)
+{
+    if (!len || addr < USERBASE || addr >= USERTOP || len > USERTOP - addr)
+        return 0;
+    *start = ROUNDDOWN(addr, PGSIZE);
+    *end = ROUNDUP(addr + len, PGSIZE);
+    return 1;
+}
+
+// Include both boundary gaps. Equal-size candidates keep the lower address.
+static uintptr_t
+best_fit_gap(struct mm_struct *mm, size_t size)
+{
+    uintptr_t left = USERBASE, best = 0;
+    size_t min_gap = USERTOP;
+    list_entry_t *head = &mm->mmap_list;
+    for (list_entry_t *le = list_next(head); ; le = list_next(le)) {
+        struct vma_struct *vma = le == head ? NULL : le2vma(le, list_link);
+        uintptr_t right = vma == NULL ? USERTOP : vma->vm_start;
+        if (right > USERTOP) right = USERTOP;
+        if (right > left && right - left >= size && right - left < min_gap) {
+            min_gap = right - left;
+            best = left;
+        }
+        if (vma == NULL || vma->vm_end >= USERTOP) break;
+        if (vma->vm_end > left) left = ROUNDUP(vma->vm_end, PGSIZE);
+    }
+    return best;
+}
+
+uintptr_t
+do_mmap(struct mm_struct *mm, uintptr_t addr, size_t len, uint32_t vm_flags,
+        struct file *file, off_t offset)
+{
+    if (mm == NULL || !len || len > USERTOP - USERBASE ||
+        !vm_flags || (vm_flags & ~(VM_READ | VM_WRITE | VM_EXEC)))
+        return -E_INVAL;
+    if (file != NULL && (file->status != FD_OPENED || !file->readable ||
+        offset < 0 || offset % PGSIZE || offset / PGSIZE > 0x7fffffff))
+        return -E_INVAL;
+
+    uintptr_t start, end;
+    if (addr == 0) {
+        size_t size = ROUNDUP(len, PGSIZE);
+        start = best_fit_gap(mm, size);
+        if (start == 0) return -E_NO_MEM;
+        end = start + size;
+    } else {
+        if (!mapping_bounds(addr, len, &start, &end)) return -E_INVAL;
+        list_entry_t *head = &mm->mmap_list;
+        for (list_entry_t *le = list_next(head); le != head; le = list_next(le)) {
+            struct vma_struct *cur = le2vma(le, list_link);
+            if (cur->vm_start >= end) break;
+            if (cur->vm_end > start) return -E_INVAL;
+        }
+    }
+
+    struct vma_struct *vma = vma_create(start, end, vm_flags);
+    if (vma == NULL) return -E_NO_MEM;
+    if (file != NULL)
+        vma_attach_file(vma, file, offset / PGSIZE, current ? current->filesp : NULL);
+    insert_vma_struct(mm, vma);
+    return start;
+}
+
  //lab9 function3 YOUR CODE

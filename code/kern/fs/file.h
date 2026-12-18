@@ -24,6 +24,7 @@ struct file {
 };
 
 void fd_array_init(struct file *fd_array);
+void fd_array_release(struct file *file);
 void fd_array_open(struct file *file);
 void fd_array_close(struct file *file);
 void fd_array_dup(struct file *to, struct file *from);

@@ -80,7 +80,7 @@ fd_array_acquire(struct file *file) {
 }
 
 // fd_array_release - file's open_count--; if file's open_count-- == 0 , then call fd_array_free to free this file item
-static void
+void
 fd_array_release(struct file *file) {
     assert(file->status == FD_OPENED || file->status == FD_CLOSED);
     assert(fopen_count(file) > 0);
