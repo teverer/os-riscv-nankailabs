@@ -96,3 +96,26 @@ int do_munmap(struct mm_struct *mm, uintptr_t addr, size_t len);
 **Requirements**: 说明访问如何采集，区分准确记录和周期采样，分析算法代价和适用范围。
 分别执行专项测试和普通 make grade，报告只使用实测数据。
 ~~~
+
+## 五、Challenge 2：共享映射与写时复制【邵毅 2412195】
+
+~~~text
+[PROMPT]
+扩展 Lab9 的 mmap、缺页、fork 和 munmap，完成共享文件页与私有写时复制，标记 2412195。
+
+[RELY]
+MAP_SHARED/MAP_PRIVATE 与 VM_READ/VM_WRITE 的数值重叠，先在系统调用层转换。
+复用 VMA、inode、页偏移、PTE 软件位、page_insert、页引用和文件读写接口。
+
+[GUARANTEE]
+同一文件同一页的共享映射在不同进程中可见。私有写入不修改原文件。
+保持原有 do_mmap 签名、最佳适配选址和完整 VMA 解除规则。
+
+[SPECIFICATION]
+**Pre-Condition**: 检查映射类型和描述符权限，私有可写映射允许只读文件。
+**Case 1**: 共享页按文件和页号复用，解除映射或进程退出时写回脏数据，保留其他引用。
+**Case 2**: 私有映射首次写入及 fork 后写入按需复制，刷新 TLB，不放宽只读保护。
+**Post-Condition**: 回收页表、缓存和文件引用，失败时避免泄漏或破坏其他映射。
+**Requirements**: 用 make challenge2 核对跨进程可见性、文件回读、偏移隔离、匿名共享、
+私有写隔离和引用回收。重新运行 make grade、testmmap 和原有扩展测试。
+~~~
