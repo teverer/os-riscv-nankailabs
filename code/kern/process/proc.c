@@ -520,6 +520,10 @@ init_main(void *arg)
     cprintf("To U: \"%s\".\n", (const char *)arg);
     cprintf("To U: \"en.., Bye, Bye. :)\"\n");
 
+#ifdef CHECK_RCU
+    extern void check_rcu(void);
+    check_rcu();
+#endif
 #ifdef CHECK_LOCKS
     extern void check_detection(void);
     check_detection();

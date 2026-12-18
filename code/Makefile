@@ -304,3 +304,7 @@ tags:
 .PHONY: challenge1
 challenge1:
 	@python3 tools/check_detect.py
+
+.PHONY: challenge2
+challenge2:
+	@python3 -u tools/check_rcu.py
