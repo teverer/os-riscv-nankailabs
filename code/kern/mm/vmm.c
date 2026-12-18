@@ -692,4 +692,29 @@ do_mmap(struct mm_struct *mm, uintptr_t addr, size_t len, uint32_t vm_flags,
     return start;
 }
 
- //lab9 function3 YOUR CODE
+// lab9 function3 2411353
+int
+do_munmap(struct mm_struct *mm, uintptr_t addr, size_t len)
+{
+    uintptr_t start, end;
+    if (mm == NULL || !mapping_bounds(addr, len, &start, &end))
+        return -E_INVAL;
+
+    list_entry_t *head = &mm->mmap_list;
+    for (list_entry_t *le = list_next(head); le != head; le = list_next(le)) {
+        struct vma_struct *vma = le2vma(le, list_link);
+        if (vma->vm_start < start) continue;
+        if (vma->vm_start != start || vma->vm_end != end) return -E_INVAL;
+
+        if (mm->pgdir != NULL) {
+            unmap_range(mm->pgdir, start, end);
+            exit_range(mm->pgdir, start, end);
+        }
+        mm->mmap_cache = NULL;
+        list_del(le);
+        mm->map_count--;
+        vma_destroy(vma);
+        return 0;
+    }
+    return -E_INVAL;
+}
