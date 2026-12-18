@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <assert.h>
 #include <default_sched.h>
+#ifdef SCHED_BENCH
+#include <clock.h>
+#endif
 
 // the list of timer
 static list_entry_t timer_list;
@@ -52,7 +55,17 @@ void sched_init(void)
 {
     list_init(&timer_list);
 
+    //lab6 challenge1 2412195: select a policy at build time.
+#if defined(SCHED_RR)
     sched_class = &default_sched_class;
+#elif defined(SCHED_FIFO)
+    sched_class = &fifo_sched_class;
+#elif defined(SCHED_SJF)
+    sched_class = &sjf_sched_class;
+#else
+    //lab6 function3 2412352
+    sched_class = &stride_sched_class;
+#endif
 
     rq = &__rq;
     rq->max_time_slice = MAX_TIME_SLICE;
@@ -60,6 +73,48 @@ void sched_init(void)
 
     cprintf("sched class: %s\n", sched_class->name);
 }
+
+#ifdef SCHED_BENCH
+//lab6 challenge1 2412195: only the benchmark's CPU-bound children have
+// a user process as parent. The parent waits for every child before exiting.
+struct job_stats
+{
+    unsigned int ready, first, runtime, switches;
+};
+
+static struct job_stats jobs[MAX_PID];
+static unsigned int last_switch;
+
+static bool is_job(struct proc_struct *proc)
+{
+    return proc->parent != NULL && proc->parent->mm != NULL;
+}
+
+static void record_switch(struct proc_struct *prev, struct proc_struct *next)
+{
+    unsigned int now = ticks;
+    if (is_job(prev))
+    {
+        struct job_stats *job = &jobs[prev->pid];
+        job->runtime += now - last_switch;
+        if (prev->state == PROC_ZOMBIE)
+        {
+            cprintf("job pid=%d work=%u A=%u S=%u F=%u T=%u switches=%u\n",
+                    prev->pid, prev->lab6_priority, job->ready, job->first,
+                    now, job->runtime, job->switches);
+        }
+    }
+    if (is_job(next))
+    {
+        struct job_stats *job = &jobs[next->pid];
+        if (job->switches++ == 0)
+        {
+            job->first = now;
+        }
+    }
+    last_switch = now;
+}
+#endif
 
 void wakeup_proc(struct proc_struct *proc)
 {
@@ -69,6 +124,12 @@ void wakeup_proc(struct proc_struct *proc)
     {
         if (proc->state != PROC_RUNNABLE)
         {
+#ifdef SCHED_BENCH
+            if (proc->state == PROC_UNINIT && is_job(proc))
+            {
+                jobs[proc->pid] = (struct job_stats){.ready = ticks};
+            }
+#endif
             proc->state = PROC_RUNNABLE;
             proc->wait_state = 0;
             if (proc != current)
@@ -107,6 +168,9 @@ void schedule(void)
         next->runs++;
         if (next != current)
         {
+#ifdef SCHED_BENCH
+            record_switch(current, next);
+#endif
             proc_run(next);
         }
     }
