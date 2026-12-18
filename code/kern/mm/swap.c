@@ -1,6 +1,7 @@
 #include <swap.h>
 #include <swapfs.h>
 #include <swap_fifo.h>
+#include <swap_clock.h>
 #include <stdio.h>
 #include <string.h>
 #include <memlayout.h>
@@ -48,6 +49,9 @@ int swap_init(void)
           swap_init_ok = 1;
           cprintf("SWAP: manager = %s\n", sm->name);
           check_swap();
+          sm = &swap_manager_clock;
+          r = sm->init();
+          cprintf("SWAP: manager = %s\n", sm->name);
      }
 
      return r;

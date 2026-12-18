@@ -86,6 +86,10 @@ best_fit_alloc_pages(size_t n) {
         }
         nr_free -= n;
         ClearPageProperty(page);
+        for (size_t i = 0; i < n; i++) {
+            page[i].pra_owner = NULL;
+            page[i].visited = 0;
+        }
     }
     return page;
 }

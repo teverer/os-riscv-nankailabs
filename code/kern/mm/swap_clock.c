@@ -6,32 +6,63 @@
 #include <swap_clock.h>
 #include <list.h>
 
-/* [wikipedia]The simplest Page Replacement Algorithm(PRA) is a FIFO algorithm. The first-in, first-out
- * page replacement algorithm is a low-overhead algorithm that requires little book-keeping on
- * the part of the operating system. The idea is obvious from the name - the operating system
- * keeps track of all the pages in memory in a queue, with the most recent arrival at the back,
- * and the earliest arrival in front. When a page needs to be replaced, the page at the front
- * of the queue (the oldest page) is selected. While FIFO is cheap and intuitive, it performs
- * poorly in practical application. Thus, it is rarely used in its unmodified form. This
- * algorithm experiences Belady's anomaly.
- *
- * Details of FIFO PRA
- * (1) Prepare: In order to implement FIFO PRA, we should manage all swappable pages, so we can
- *              link these pages into pra_list_head according the time order. At first you should
- *              be familiar to the struct list in list.h. struct list is a simple doubly linked list
- *              implementation. You should know howto USE: list_init, list_add(list_add_after),
- *              list_add_before, list_del, list_next, list_prev. Another tricky method is to transform
- *              a general list struct to a special struct (such as struct page). You can find some MACRO:
- *              le2page (in memlayout.h), (in future labs: le2vma (in vmm.h), le2proc (in proc.h),etc.
- */
+#include <error.h>
+#include <mmu.h>
 
-list_entry_t pra_list_head, *curr_ptr;
-/*
- * (2) _fifo_init_mm: init pra_list_head and let  mm->sm_priv point to the addr of pra_list_head.
- *              Now, From the memory control struct mm_struct, we can access FIFO PRA
- */
+// lab9 function1: 2412352. The first entry is the clock hand.
+static int
+_clock_init_mm(struct mm_struct *mm)
+{
+    if (mm == NULL) return -E_INVAL;
+    list_init(&mm->pra_head);
+    mm->sm_priv = &mm->pra_head;
+    return 0;
+}
 
-//lab9 function1 YOUR CODE 
+static int
+_clock_map_swappable(struct mm_struct *mm, uintptr_t addr, struct Page *page, int swap_in)
+{
+    if (mm == NULL || mm->sm_priv == NULL || page == NULL || page->pra_owner != NULL)
+        return -E_INVAL;
+    page->pra_owner = mm;
+    page->pra_vaddr = ROUNDDOWN(addr, PGSIZE);
+    page->visited = 1;
+    list_add_before(mm->sm_priv, &page->pra_page_link);
+    return 0;
+}
+
+static int
+_clock_swap_out_victim(struct mm_struct *mm, struct Page **ptr_page, int in_tick)
+{
+    if (mm == NULL || mm->sm_priv == NULL || ptr_page == NULL || in_tick)
+        return -E_INVAL;
+    list_entry_t *head = mm->sm_priv;
+    while (!list_empty(head)) {
+        list_entry_t *link = list_next(head);
+        struct Page *page = le2page(link, pra_page_link);
+        list_del_init(link);
+        page->pra_owner = NULL;
+        // Standalone replacement tests have no page table.
+        if (mm->pgdir != NULL) {
+            pte_t *pte = get_pte(mm->pgdir, page->pra_vaddr, 0);
+            if (pte == NULL || !(*pte & PTE_V) || pte2page(*pte) != page)
+                continue;
+            if (*pte & PTE_A) {
+                page->visited = 1;
+                *pte &= ~PTE_A;
+                tlb_invalidate(mm->pgdir, page->pra_vaddr);
+            }
+        }
+        if (!page->visited) {
+            *ptr_page = page;
+            return 0;
+        }
+        page->visited = 0;
+        page->pra_owner = mm;
+        list_add_before(head, link);
+    }
+    return -E_INVAL;
+}
 
 static int
 _clock_check_swap(void) {
@@ -108,7 +139,17 @@ _clock_init(void)
 static int
 _clock_set_unswappable(struct mm_struct *mm, uintptr_t addr)
 {
-    return 0;
+    if (mm == NULL || mm->sm_priv == NULL) return -E_INVAL;
+    list_entry_t *head = mm->sm_priv;
+    for (list_entry_t *le = list_next(head); le != head; le = list_next(le)) {
+        struct Page *page = le2page(le, pra_page_link);
+        if (page->pra_vaddr == ROUNDDOWN(addr, PGSIZE)) {
+            list_del_init(le);
+            page->pra_owner = NULL;
+            return 0;
+        }
+    }
+    return -E_INVAL;
 }
 
 static int
