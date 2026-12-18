@@ -125,3 +125,24 @@ Lab7 管程与条件变量、Lab8 文件表复制、文件读写和关闭路径�
 **Requirements**: 说明空读、满写、并发读写、原子短写、最后一个端点关闭和错误回滚。
 **Post-Condition**: fork、dup 和 close 后引用保持一致，阻塞者不会因关闭丢失通知。
 ~~~
+
+## 五、Challenge 2：UNIX 软链接和硬链接【王治中 2412352】
+
+~~~text
+[PROMPT]
+结合 Linux 实现和 Lab8 的 VFS/SFS，给出软链接和硬链接的设计方案，负责人 2412352。
+
+[RELY]
+核对 sfs_disk_inode、sfs_disk_entry、SFS_TYPE_LINK、inode 引用和目录查找接口。
+查阅 Linux 内核源码及手册，在报告对应段落注明来源。
+
+[GUARANTEE]
+给出具体的 C 结构体及 link、symlink、readlink、unlink 和路径解析接口的语义。
+本题只交设计，区分已有字段与拟增加的接口。
+
+[SPECIFICATION]
+**Pre-Condition**: 检查源、目标目录、同名项、跨文件系统限制和链接计数上限。
+**Case 1**: 硬链接共享 inode。区分删除名字、关闭文件和回收磁盘块的时机。
+**Case 2**: 软链接保存路径，处理相对路径、悬空链接、循环和末级是否跟随。
+**Post-Condition**: 同步目录项和引用计数。说明锁顺序、失败回滚及并发验证场景。
+~~~
