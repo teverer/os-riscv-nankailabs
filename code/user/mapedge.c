@@ -1,5 +1,7 @@
 // Lab9 function3 2411353: preserve adjacent mappings and live file references.
 #include <ulib.h>
+#include <stdio.h>
+#include <error.h>
 #include <unistd.h>
 #include <file.h>
 
@@ -35,5 +37,17 @@ int main(void)
     assert(munmap(elf, PAGE) == 0);
     assert(waitpid(pid, &status) == 0 && status == 0);
     cprintf("mmap after close and fork: PASS\n");
+
+    // A protection fault on a present, read-only page must not trigger swap-in.
+    pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        volatile int *ro = mmap(NULL, PAGE, PROT_READ, flags, -1, 0);
+        assert((void *)ro != MAP_FAILED && *ro == 0);
+        *ro = 1;
+        exit(1);
+    }
+    assert(waitpid(pid, &status) == 0 && status == -E_INVAL);
+    cprintf("read-only write rejected: PASS\n");
     return 0;
 }
