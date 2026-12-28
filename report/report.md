@@ -212,64 +212,125 @@ case IRQ_S_TIMER:
 
 `current` 的检查放在 `ticks++` 之后。即使当前进程尚未建立，内核也能设置下一次时钟事件并继续计时。
 
-**调度类 `sched_class` 与运行队列 `run_queue`**
+#### 任务三：调度器框架理解分析
 
-[sched.h](../code/kern/schedule/sched.h) 中的 `struct sched_class` 通过五个函数指针约定操作。通用代码只决定调用时机，具体算法负责维护队列和选择进程。
+##### 1. 调度类结构体分析（`struct sched_class`）
 
-| 接口 | 调用时机 | 职责 |
+[sched.h](../code/kern/schedule/sched.h) 中的 `struct sched_class` 包含调度类名称 `name` 和五个函数指针，将通用调度框架与具体调度策略分离：
+
+| 成员 | 调用时机 | 职责 |
 |---|---|---|
-| `init` | `sched_init()` 选定调度类后 | 建立空队列，初始化计数和调度参数 |
-| `enqueue` | 进程被唤醒，或当前进程让出 CPU 后仍可运行 | 将进程加入本策略的就绪队列 |
-| `pick_next` | `schedule()` 完成当前进程的状态检查后 | 选出候选进程，空队列返回 `NULL` |
-| `dequeue` | 框架取得非空候选进程后 | 将选中的进程从队列中移除 |
-| `proc_tick` | 普通进程收到时钟节拍时 | 按策略更新剩余时间片，决定是否请求调度 |
+| `name` | `sched_init()` 初始化完成后打印 | 标识当前启用的调度器名称（如 `RR_scheduler`、`stride_scheduler`） |
+| `init` | `sched_init()` 选定调度类并设置 `rq` 后 | 初始化空运行队列、清零进程计数并确保时间片上限有效 |
+| `enqueue` | `wakeup_proc()` 唤醒进程，或 `schedule()` 中当前进程仍可运行时 | 将就绪进程加入本策略维护的运行队列并更新计数与时间片 |
+| `pick_next` | `schedule()` 完成当前进程状态处理后 | 按当前策略选出下一个候选进程，队列为空时返回 `NULL` |
+| `dequeue` | `schedule()` 取得非空候选进程后 | 将被选中的进程从运行队列中移除并同步计数 |
+| `proc_tick` | `IRQ_S_TIMER` 经 `sched_class_proc_tick()` 传入普通进程时 | 按策略更新剩余时间片，并在耗尽时置位 `need_resched` |
 
-Lab 5 没有独立的 `struct run_queue`。Lab 6 新增该结构，用 `proc_num` 记录排队进程数，用 `max_time_slice` 规定时间片上限。RR 按到达顺序取队首，使用双向链表 `run_list`。Stride 每次取累计值最小的进程，使用斜堆根指针 `lab6_run_pool`。两种结构共用一个队列定义，每个进程只加入当前策略使用的结构。
+**为什么使用函数指针而不是直接实现固定调度函数：**
 
-**`sched_init` 与调度算法的切换**
+1. **在 C 语言中实现多态与策略解耦。** 函数指针表相当于面向对象中的抽象接口，`sched.c` 只需面向 `struct sched_class` 编程，负责“何时调度、如何关中断与切换上下文”，而具体算法只负责“维护队列与选择下一个进程”。
+2. **避免修改调用方与条件分支膨胀。** 若直接硬编码固定调度函数，每新增一种算法都需要改动 `wakeup_proc()`、`schedule()` 和时钟处理逻辑，或堆砌大量 `if/else` 分支；采用函数指针后，替换策略只需更换一次指针绑定。
+3. **便于独立测试与扩展。** `tools/test_lab6.c` 可直接通过结构体指针分别验证 RR 与 Stride，内核也预留了未来扩展多核负载均衡接口（`load_balance` / `get_proc`）的空间。
 
-Lab 6 增加了 `sched_init()`。创建 `initproc` 时就要调用 `enqueue`，因此 `kern_init()` 必须先调用 `sched_init()`，再调用 `proc_init()`。`sched_init()` 选定调度类后，将 `rq` 指向静态队列 `__rq`，将 `rq->max_time_slice` 设为 `MAX_TIME_SLICE`（5 拍），再由对应的 `init` 建立空队列。
+##### 2. 运行队列结构体分析（`struct run_queue`）
 
-初始框架将 `sched_class` 指向 RR 的 `default_sched_class`。加入 Stride 时，在 `default_sched_stride.c` 定义回调和 `stride_sched_class`，沿用 `default_sched.h` 中已有的声明，在 `sched_init()` 切换指针。最终代码默认使用 Stride，编译时定义 `SCHED_RR`、`SCHED_FIFO` 或 `SCHED_SJF` 可切换策略。`wakeup_proc()` 和 `schedule()` 通过同一组函数指针操作队列，无需分别判断链表或斜堆。
+- **Lab 5 与 Lab 6 的差异：** Lab 5 的 `kern/schedule/sched.h` 中**没有定义 `struct run_queue`**，只声明了 `schedule()` 与 `wakeup_proc()`。Lab 5 调度时直接遍历全局进程链表 `proc_list`，其中混杂了 `PROC_SLEEPING`、`PROC_ZOMBIE` 等不可运行进程，查找复杂度为 $O(N)$。Lab 6 新增独立的 `struct run_queue`，包含四个字段：双向链表头 `run_list`、排队进程数 `proc_num`、时间片上限 `max_time_slice` 以及斜堆根指针 `lab6_run_pool`，仅存放当前等待 CPU 的就绪进程。
+- **为什么同时支持链表和斜堆：** 不同调度算法对就绪队列的操作特征不同。RR（以及 FIFO）按先来先服务轮转，使用循环双向链表 `run_list` 即可实现 $O(1)$ 的队尾插入与队首取出；Stride 每次需要选出 `lab6_stride` 最小的进程，若用链表扫描需要 $O(n)$，而使用斜堆 `lab6_run_pool` 可将插入、删除与合并降至均摊 $O(\log n)$ 且取最小值为 $O(1)$。在同一结构体中同时保留两个字段，使通用框架只需维护一个静态 `struct run_queue __rq`，各策略按需使用自己的结构即可。
 
-**`wakeup_proc` 与 `schedule`**
+##### 3. 调度器框架函数分析（`sched_init`、`wakeup_proc`、`schedule`）
 
-`wakeup_proc()` 在关中断后检查进程状态，清除等待原因，将新就绪的非当前进程交给 `sched_class_enqueue()`。重复唤醒可运行进程时只发出警告。`schedule()` 也会调用入队接口，此时入队的是仍可运行的当前进程。两个入口都跳过 `idleproc`。
+| 函数 | Lab 5 实现 | Lab 6 实现变化 |
+|---|---|---|
+| `sched_init()` | 无此函数 | 新增初始化入口：初始化 `timer_list`，绑定 `sched_class`，将 `rq` 指向静态 `__rq`，设置 `rq->max_time_slice = MAX_TIME_SLICE`（5 拍），并调用 `sched_class->init(rq)` |
+| `wakeup_proc()` | 关中断后仅将状态改为 `PROC_RUNNABLE` 并清除 `wait_state` | 在修改状态和清除 `wait_state` 后，对非 `current` 进程额外调用 `sched_class_enqueue(proc)` 将其放入就绪队列（重复唤醒可运行进程时仅告警） |
+| `schedule()` | 关中断、清 `need_resched`，沿全局 `proc_list` 环形线性查找下一个 `PROC_RUNNABLE` 进程 | 改为通用三段式骨架：若 `current` 仍可运行则经 `sched_class_enqueue(current)` 回队 → 调用 `sched_class_pick_next()` 选出候选 → 非空则 `sched_class_dequeue(next)` 出队，否则回退 `idleproc` → 仅当 `next != current` 时执行 `proc_run(next)` |
 
-时钟中断、进程等待和退出时的调度流程如下。
+**如何与具体调度算法解耦：** [sched.c](../code/kern/schedule/sched.c) 定义了静态内联包装函数 `sched_class_enqueue()`、`sched_class_dequeue()`、`sched_class_pick_next()` 以及对外节拍接口 `sched_class_proc_tick()`，由包装层统一屏蔽 `idleproc`（不入队、收到时钟直接置 `need_resched = 1`）并转发到 `sched_class->xxx`。因此 `wakeup_proc()`、`schedule()` 和 `trap.c` 完全不依赖底层是链表还是斜堆，也不包含任何特定算法逻辑。
+
+##### 4. 调度类初始化流程与 `default_sched_class` 的关联
+
+从内核启动到调度器初始化完成并进入首次调度的完整路径如下（见 [init.c](../code/kern/init/init.c)）：
 
 ```text
-IRQ_S_TIMER
-  → clock_set_next_event() → ticks++
-  → 若 current == NULL，结束本次时钟处理
-  → 否则调用 sched_class_proc_tick(current)
-      ├─ idleproc → need_resched = 1 → 返回 cpu_idle() → schedule()
-      └─ 普通进程 → sched_class->proc_tick(rq, current)
-          → trap() 返回前
-              ├─ 来自内核态 → 恢复原执行流，保留调度请求
-              └─ 来自用户态
-                  ├─ 已设置 PF_EXITING → do_exit(-E_KILLED)
-                  ├─ 否则若 need_resched == 1 → schedule()
-                  └─ 其余情况 → 返回用户态
-
-do_wait() 需要等待子进程 → PROC_SLEEPING → schedule()
-do_exit() → PROC_ZOMBIE
-  → 若父进程正等待子进程，调用 wakeup_proc(parent) → enqueue(rq, parent)
-  → schedule()
-
-schedule()
-  → local_intr_save() → current->need_resched = 0
-  → 当前进程可运行且非 idleproc 时，调用 enqueue(rq, current)
-  → sched_class_pick_next() → pick_next(rq)
-      ├─ 队列为空 → next = idleproc
-      └─ 选中进程 → dequeue(rq, next)
-  → next->runs++
-      ├─ next == current → 继续运行
-      └─ next != current → proc_run(next) → switch_to()
-  → local_intr_restore()
+kern_init()
+  → cons_init() → print_kerninfo() → dtb_init()
+  → pmm_init() → pic_init() → idt_init() → vmm_init()
+  → sched_init()                       // 必须在 proc_init() 之前完成
+      → list_init(&timer_list)
+      → sched_class = &default_sched_class  // 初始框架绑定 RR，模块三后切换为 Stride
+      → rq = &__rq; rq->max_time_slice = MAX_TIME_SLICE
+      → sched_class->init(rq)
+  → proc_init()                        // 创建 idleproc 和 initproc（唤醒 initproc 会触发 enqueue）
+  → clock_init() → intr_enable()
+  → cpu_idle() → schedule() → proc_run(initproc)
 ```
 
-**`need_resched` 记录尚未处理的调度请求。** 时间片耗尽或进程主动调用 `yield` 时置位，进入 `schedule()` 后清零。若队列中只有当前进程，重新选择的结果仍是它自己。此时 `next->runs` 增加一次，但没有发生上下文切换。
+`sched_init()` 必须排在 `proc_init()` 之前，因为 `proc_init()` 通过 `kernel_thread()` 创建 `initproc` 时会调用 `do_fork()` → `wakeup_proc()` → `sched_class_enqueue()`，此时调度类和运行队列必须已就绪。
+
+**`default_sched_class` 与框架建立关联的方式：**
+1. [default_sched.c](../code/kern/schedule/default_sched.c) 定义全局结构体实例 `struct sched_class default_sched_class`，将其五个函数指针成员分别绑定到 `RR_init`、`RR_enqueue`、`RR_dequeue`、`RR_pick_next`、`RR_proc_tick`。
+2. [default_sched.h](../code/kern/schedule/default_sched.h) 通过 `extern struct sched_class default_sched_class;` 导出外部符号声明。
+3. [sched.c](../code/kern/schedule/sched.c) 包含 `default_sched.h`，在 `sched_init()` 中将文件内静态指针 `static struct sched_class *sched_class` 指向 `&default_sched_class`，随后调用 `sched_class->init(rq)`，后续所有 `sched_class_*` 调用即自动路由到 RR 的实现。
+
+##### 5. 进程调度流程与 `need_resched` 的作用
+
+时钟中断抢占、进程阻塞/退出触发调度以及唤醒入队的完整流程如下：
+
+```mermaid
+flowchart TD
+    T0["IRQ_S_TIMER 时钟中断"] --> T1["clock_set_next_event() 与 ticks++"]
+    T1 --> T2{"current 是否为空?"}
+    T2 -- "是" --> T_END["结束本次中断处理"]
+    T2 -- "否" --> T3["sched_class_proc_tick(current)"]
+    T3 --> T4{"current == idleproc?"}
+    T4 -- "是" --> T5["置 need_resched = 1"]
+    T5 --> T6["返回 cpu_idle() 循环"]
+    T6 --> S0
+    T4 -- "否" --> T7["sched_class->proc_tick(rq, current)"]
+    T7 --> T8["trap() 返回前检查"]
+    T8 --> T9{"来自用户态?"}
+    T9 -- "否(内核态)" --> T_RET_K["恢复原内核执行流(保留标志)"]
+    T9 -- "是" --> T10{"已设 PF_EXITING?"}
+    T10 -- "是" --> T_EXIT["do_exit(-E_KILLED)"]
+    T10 -- "否" --> T11{"need_resched == 1?"}
+    T11 -- "否" --> T_RET_U["返回用户态继续执行"]
+    T11 -- "是" --> S0
+
+    W1["do_wait() 睡眠阻塞"] --> S0
+    W2["do_exit() 变为 PROC_ZOMBIE"] --> W3["必要时 wakeup_proc(parent) -> sched_class_enqueue()"]
+    W3 --> S0
+
+    S0["schedule(): 关中断, current->need_resched = 0"] --> S1{"current 为 RUNNABLE 且非 idleproc?"}
+    S1 -- "是" --> S2["sched_class_enqueue(current)"]
+    S1 -- "否" --> S3
+    S2 --> S3["next = sched_class_pick_next()"]
+    S3 --> S4{"next != NULL?"}
+    S4 -- "是" --> S5["sched_class_dequeue(next)"]
+    S4 -- "否(空队列)" --> S6["next = idleproc"]
+    S5 --> S7["next->runs++"]
+    S6 --> S7
+    S7 --> S8{"next != current?"}
+    S8 -- "是" --> S9["proc_run(next) -> switch_to()"]
+    S8 -- "否(无需切换)" --> S10["保持当前进程运行"]
+    S9 --> S11["local_intr_restore() 返回"]
+    S10 --> S11
+```
+
+**`need_resched` 标志的作用与生命周期：**
+- **置位时机：** 普通进程时间片耗尽时由 `proc_tick()` 置 `1`；`idleproc` 收到时钟中断时由 `sched_class_proc_tick()` 置 `1`；进程调用 `do_yield()` 主动让出 CPU 时置 `1`。
+- **检查时机：** 中断处理函数本身不直接调用 `schedule()`，而是由 `trap()` 在返回用户态前检查 `current->need_resched`，或由 `cpu_idle()` 在主循环中轮询检查。若时钟中断发生在内核态，`trap()` 不立即切换，保留该标志直到安全调度点再处理，避免了内核态重入风险。
+- **清除时机：** 进入 `schedule()` 关中断后立即执行 `current->need_resched = 0`，避免重复触发调度。若就绪队列仅有当前进程，重新选中它后 `next->runs` 仍会递增，但因为 `next == current` 不会触发 `proc_run()` 上下文切换。
+
+##### 6. 调度算法切换机制
+
+以新增并切换为 Stride 调度（以及 Challenge 1 新增 FIFO/SJF）为例，只需修改以下三处代码：
+
+1. **实现调度策略类：** 在 `kern/schedule/default_sched_stride.c`（或新建 `extra_sched.c`）中实现 `init`、`enqueue`、`dequeue`、`pick_next`、`proc_tick` 五个回调函数，并定义 `struct sched_class stride_sched_class`（或 `fifo_sched_class`、`sjf_sched_class`）。
+2. **导出调度类声明：** 在 `kern/schedule/default_sched.h` 中添加对应的 `extern struct sched_class ...;` 声明（`stride_sched_class` 已预留声明，Challenge 1 新增了 FIFO/SJF 声明）。
+3. **修改绑定指针：** 在 `kern/schedule/sched.c` 的 `sched_init()` 中将 `sched_class` 指针指向目标调度类（本实验最终代码默认选用 `&stride_sched_class`，并支持通过编译宏 `SCHED_RR`、`SCHED_FIFO`、`SCHED_SJF` 在构建时切换）。
+
+**为什么该框架便于切换调度算法：** 调度策略通过 `struct sched_class` 接口完全封装，通用调度入口（`wakeup_proc()`、`schedule()`）、时钟中断分发（`trap.c`）和进程管理（`proc.c`）均只依赖统一抽象而不感知具体数据结构与选取规则。因此新增或切换算法符合开闭原则，改动面极小且不会破坏原有调度器。
 
 #### 实现迭代过程
 
