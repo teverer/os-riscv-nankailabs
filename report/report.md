@@ -278,43 +278,29 @@ kern_init()
 时钟中断抢占、进程阻塞/退出触发调度以及唤醒入队的完整流程如下：
 
 ```mermaid
-flowchart TD
-    T0["IRQ_S_TIMER 时钟中断"] --> T1["clock_set_next_event() 与 ticks++"]
-    T1 --> T2{"current 是否为空?"}
-    T2 -- "是" --> T_END["结束本次中断处理"]
-    T2 -- "否" --> T3["sched_class_proc_tick(current)"]
-    T3 --> T4{"current == idleproc?"}
-    T4 -- "是" --> T5["置 need_resched = 1"]
-    T5 --> T6["返回 cpu_idle() 循环"]
-    T6 --> S0
-    T4 -- "否" --> T7["sched_class->proc_tick(rq, current)"]
-    T7 --> T8["trap() 返回前检查"]
-    T8 --> T9{"来自用户态?"}
-    T9 -- "否(内核态)" --> T_RET_K["恢复原内核执行流(保留标志)"]
-    T9 -- "是" --> T10{"已设 PF_EXITING?"}
-    T10 -- "是" --> T_EXIT["do_exit(-E_KILLED)"]
-    T10 -- "否" --> T11{"need_resched == 1?"}
-    T11 -- "否" --> T_RET_U["返回用户态继续执行"]
-    T11 -- "是" --> S0
+flowchart LR
+    subgraph Trigger["1. 触发调度与唤醒入队"]
+        direction TB
+        T1["IRQ_S_TIMER 时钟中断: 定时与 ticks++, 调 sched_class_proc_tick()"]
+        T2["普通进程: proc_tick() 耗尽时间片置 need_resched=1"]
+        T3["idleproc: 置 need_resched=1, 返回 cpu_idle()"]
+        T4["do_wait() 阻塞 / do_exit() 退出 (按需 wakeup_proc -> enqueue)"]
+        T1 --> T2
+        T1 --> T3
+    end
 
-    W1["do_wait() 睡眠阻塞"] --> S0
-    W2["do_exit() 变为 PROC_ZOMBIE"] --> W3["必要时 wakeup_proc(parent) -> sched_class_enqueue()"]
-    W3 --> S0
+    subgraph Sched["2. schedule() 关中断执行"]
+        direction TB
+        S1["清 need_resched=0; 若 RUNNABLE 且非 idle 则 enqueue(current)"]
+        S2["next = sched_class_pick_next()"]
+        S3["非空: dequeue(next) / 空队列: next = idleproc"]
+        S4["next->runs++; next != current 时 proc_run(next) -> switch_to()"]
+        S1 --> S2 --> S3 --> S4
+    end
 
-    S0["schedule(): 关中断, current->need_resched = 0"] --> S1{"current 为 RUNNABLE 且非 idleproc?"}
-    S1 -- "是" --> S2["sched_class_enqueue(current)"]
-    S1 -- "否" --> S3
-    S2 --> S3["next = sched_class_pick_next()"]
-    S3 --> S4{"next != NULL?"}
-    S4 -- "是" --> S5["sched_class_dequeue(next)"]
-    S4 -- "否(空队列)" --> S6["next = idleproc"]
-    S5 --> S7["next->runs++"]
-    S6 --> S7
-    S7 --> S8{"next != current?"}
-    S8 -- "是" --> S9["proc_run(next) -> switch_to()"]
-    S8 -- "否(无需切换)" --> S10["保持当前进程运行"]
-    S9 --> S11["local_intr_restore() 返回"]
-    S10 --> S11
+    T2 -- "trap() 返回用户态且 need_resched=1" --> S1
+    T3 --> S1
+    T4 --> S1
 ```
 
 **`need_resched` 标志的作用与生命周期：**
